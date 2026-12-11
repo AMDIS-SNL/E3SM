@@ -53,21 +53,31 @@ namespace {
 // Sum of dot products over the (v, vtheta_dp, w_i, phinh_i) fields that
 // states_forcing/states_forcing_adj actually touch. dp3d/ps_v are ignored:
 // states_forcing never reads or writes them.
+// Only physical levels are summed: take_snapshot/import_snapshot copy only
+// physical levels, so pack padding never enters the forward map, while the
+// randomized lambda/forcing views do have (random) padding entries.
 double dot_state (const StateSnapshot& a, const StateSnapshot& b) {
-  return dot(ekat::scalarize(a.v),        ekat::scalarize(b.v))
-       + dot(ekat::scalarize(a.vtheta_dp),ekat::scalarize(b.vtheta_dp))
-       + dot(ekat::scalarize(a.w_i),      ekat::scalarize(b.w_i))
-       + dot(ekat::scalarize(a.phinh_i),  ekat::scalarize(b.phinh_i));
+  return dot(ekat::scalarize(a.v),        ekat::scalarize(b.v),        NUM_PHYSICAL_LEV)
+       + dot(ekat::scalarize(a.vtheta_dp),ekat::scalarize(b.vtheta_dp),NUM_PHYSICAL_LEV)
+       + dot(ekat::scalarize(a.w_i),      ekat::scalarize(b.w_i),      NUM_INTERFACE_LEV)
+       + dot(ekat::scalarize(a.phinh_i),  ekat::scalarize(b.phinh_i),  NUM_INTERFACE_LEV);
 }
 
 // Sum of dot products over the forcing fields states_forcing reads (m_fm,
 // m_fvtheta, m_fphi). m_ft is ignored: states_forcing never reads it (it's
-// tracers_forcing's input).
+// tracers_forcing's input). Physical levels only (see dot_state).
 double dot_forcing (const ElementsForcing& a, const ElementsForcing& b) {
-  return dot(ekat::scalarize(a.m_fm),     ekat::scalarize(b.m_fm))
-       + dot(ekat::scalarize(a.m_fvtheta),ekat::scalarize(b.m_fvtheta))
-       + dot(ekat::scalarize(a.m_fphi),   ekat::scalarize(b.m_fphi));
+  return dot(ekat::scalarize(a.m_fm),     ekat::scalarize(b.m_fm),     NUM_PHYSICAL_LEV)
+       + dot(ekat::scalarize(a.m_fvtheta),ekat::scalarize(b.m_fvtheta),NUM_PHYSICAL_LEV)
+       + dot(ekat::scalarize(a.m_fphi),   ekat::scalarize(b.m_fphi),   NUM_INTERFACE_LEV);
 }
+
+// Finalizes the Context singleton when it goes out of scope, so that a failed
+// REQUIRE (which throws out of the TEST_CASE) doesn't leave stale objects in
+// the Context for the next SECTION's pass through the TEST_CASE.
+struct ContextFinalizer {
+  ~ContextFinalizer () { Context::finalize_singleton(); }
+};
 
 // y += alpha*x, via a host round-trip. Fine for the small problem sizes used
 // in this unit test; avoids needing a device-side axpy kernel.
@@ -123,6 +133,9 @@ TEST_CASE("forcing_adjoint_states", "forcing_adjoint") {
   // F90 side at all: states_forcing is a purely local, per-column
   // computation (no MPI/connectivity), and ElementsGeometry/ElementsState's
   // own init()/randomize() are pure C++.
+  // Declared before anything else, so it's destroyed last (after the functor,
+  // buffers manager and local views below), on both normal and exceptional exit.
+  ContextFinalizer context_finalizer;
   auto& c = Context::singleton();
   c.create<ekat::Comm>(MPI_COMM_WORLD);
   auto& p = c.create<SimulationParams>();
@@ -250,6 +263,4 @@ TEST_CASE("forcing_adjoint_states", "forcing_adjoint") {
 
     REQUIRE_THAT (dJ_fd, Catch::Matchers::WithinRel(dJ_adj,1e-6) || Catch::Matchers::WithinAbs(dJ_adj,1e-8));
   }
-
-  c.finalize_singleton();
 }
