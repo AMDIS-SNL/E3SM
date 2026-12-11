@@ -87,6 +87,9 @@ struct Session {
 
     auto& p = c.create<SimulationParams>();
     p.transport_alg = 12;
+    // Same rule as init_simulation_params_c (which this test bypasses): SL
+    // transport needs the sphere coords (e.g., m_sphere_latlon) in ElementsGeometry.
+    p.alloc_sphere_coords = p.transport_alg > 0;
     p.qsize = qsize;
     p.limiter_option = 9;
     p.hypervis_scaling = 0;

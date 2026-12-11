@@ -267,7 +267,10 @@ if (NOT HOMMEXX_ENABLE_FWD_SENS)
   thetal_cxx_unit_test (gllfvremap_ut
     CXX_SRCS ${THETA_UT_DIR}/gllfvremap_ut.cpp
     F90_SRCS ${THETA_UT_DIR}/gllfvremap_interface.F90)
-  cxx_unit_test_add_test(gllfvremap_planar_ut gllfvremap_ut ${NUM_CPUS} "hommexx -planar")
+  # NOTE: there is no file-scope NUM_CPUS anymore (thetal_cxx_unit_test computes
+  # its rank count internally), so pass the count explicitly. 1 matches the
+  # rank count gllfvremap_ut_test gets by default.
+  cxx_unit_test_add_test(gllfvremap_planar_ut gllfvremap_ut 1 "hommexx -planar")
 endif()
 
 # EkatCreateUnitTest is now included earlier in this file (see above, near
