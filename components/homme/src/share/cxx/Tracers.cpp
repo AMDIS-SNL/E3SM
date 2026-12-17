@@ -16,6 +16,7 @@ template class TracersST<Real>;
 template class TracersST<DpFadType>;
 template class TracersST<DxFadTypeCaar>;
 template class TracersST<DxFadTypeRemap>;
+template class TracersST<DxFadTypeForcing>;
 #endif
 
 } // namespace Homme

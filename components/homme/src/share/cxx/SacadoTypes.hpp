@@ -39,6 +39,12 @@ using DxFadTypeDirk = SFadN<double, NUM_PHYSICAL_LEV*4 + NUM_INTERFACE_LEV*2>;
 // Hence this is the the same stencil as DIRK.
 using DxFadTypeRemap = DxFadTypeDirk;
 
+// The fad type for the deriv w.r.t. the inputs of ForcingFunctor::tracers_forcing that are
+// coupled within a column (see tracers_forcing_adj.cpp): {dp3d, vtheta_dp, qdp(0), Q(0),
+// fq(0), ft} at NUM_PHYSICAL_LEV midpoints, phinh_i at NUM_INTERFACE_LEV interfaces, and ps_v.
+// There is no horizontal coupling. Tracers 1..qsize-1 are not part of it.
+using DxFadTypeForcing = SFadN<double, NUM_PHYSICAL_LEV*6 + NUM_INTERFACE_LEV + 1>;
+
 template<typename T, int N>
 KOKKOS_INLINE_FUNCTION
 T ADValue(const SFadN<T,N>& v) { return v.val(); }

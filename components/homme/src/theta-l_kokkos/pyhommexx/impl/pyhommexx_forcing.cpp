@@ -6,6 +6,7 @@
 #include "ForcingFunctor.hpp"
 #include "Hommexx_Session.hpp"
 #include "TimeLevel.hpp"
+#include "Tracers.hpp"
 #include "Types.hpp"
 
 #include <ekat_assert.hpp>
@@ -28,6 +29,8 @@ constexpr int flag_fm_y   = 2;
 constexpr int flag_fm_z   = 3;
 constexpr int flag_fvtheta = 4;
 constexpr int flag_fphi    = 5;
+constexpr int flag_ft      = 6;   // temperature forcing (input of tracers_forcing)
+constexpr int flag_fq      = 7;   // tracers forcing (lives in Tracers, not ElementsForcing)
 
 int name_to_flag (const std::string& n) {
   static const std::map<std::string,int> m = {
@@ -37,19 +40,22 @@ int name_to_flag (const std::string& n) {
     {"fm_z",    flag_fm_z},
     {"fvtheta", flag_fvtheta},
     {"fphi",    flag_fphi},
+    {"ft",      flag_ft},
+    {"fq",      flag_fq},
   };
   auto it = m.find(n);
   EKAT_REQUIRE_MSG(it != m.end(),
       "[pyhommexx] Unrecognized/unsupported forcing var '" + n + "'.\n"
-      " - valid names: fm, fm_x, fm_y, fm_z, fvtheta, fphi\n");
+      " - valid names: fm, fm_x, fm_y, fm_z, fvtheta, fphi, ft, fq\n");
   return it->second;
 }
 
 template<typename T>
 void check_forcing_shape (const nb::ndarray<T>& arr,
-                          const int nelem, const int which)
+                          const int nelem, const int which, const int qsize = 0)
 {
   std::vector<int> vec_mid_shape = {nelem, 3, NP, NP, NUM_PHYSICAL_LEV};
+  std::vector<int> trc_mid_shape = {nelem, qsize, NP, NP, NUM_PHYSICAL_LEV};
   std::vector<int> scl_mid_shape = {nelem,    NP, NP, NUM_PHYSICAL_LEV};
   std::vector<int> scl_int_shape = {nelem,    NP, NP, NUM_INTERFACE_LEV};
 
@@ -60,12 +66,53 @@ void check_forcing_shape (const nb::ndarray<T>& arr,
     case flag_fm_y:
     case flag_fm_z:
     case flag_fvtheta:
+    case flag_ft:
       check_shape(arr, scl_mid_shape); break;
     case flag_fphi:
       check_shape(arr, scl_int_shape); break;
+    case flag_fq:
+      check_shape(arr, trc_mid_shape); break;
     default:
       EKAT_ERROR_MSG("[pyhommexx] check_forcing_shape: bad which.\n");
   }
+}
+
+// fq lives in Tracers (one entry per tracer), so it is handled separately from the
+// ElementsForcing fields. Layout of the numpy array: (nelem, qsize, NP, NP, nlev).
+template<typename ST>
+void get_fq_impl (nb::ndarray<double>& arr)
+{
+  const auto& tracers = Context::singleton().get<TracersST<ST>>();
+  const int nelem = tracers.num_elems();
+  const int qsize = tracers.num_tracers();
+  check_forcing_shape(arr, nelem, flag_fq, qsize);
+  assert ((int)arr.dtype().bits == 64);
+
+  ExecViewUnmanaged<double*****> trc_mid (vp2dp(arr.data()), nelem, qsize, NP, NP, NUM_PHYSICAL_LEV);
+  auto fq = tracers.fq;
+  using policy_t = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<5>>;
+  policy_t p ({0,0,0,0,0}, {nelem, qsize, NP, NP, NUM_PHYSICAL_LEV});
+  Kokkos::parallel_for(p, KOKKOS_LAMBDA (int ie, int iq, int ip, int jp, int k) {
+    trc_mid(ie,iq,ip,jp,k) = ADValue(fq(ie,iq,ip,jp,k/VECTOR_SIZE)[k%VECTOR_SIZE]);
+  });
+}
+
+template<typename ST>
+void set_fq_impl (const nb::ndarray<double>& arr)
+{
+  const auto& tracers = Context::singleton().get<TracersST<ST>>();
+  const int nelem = tracers.num_elems();
+  const int qsize = tracers.num_tracers();
+  check_forcing_shape(arr, nelem, flag_fq, qsize);
+  assert ((int)arr.dtype().bits == 64);
+
+  ExecViewUnmanaged<const double*****> trc_mid (vp2cdp(arr.data()), nelem, qsize, NP, NP, NUM_PHYSICAL_LEV);
+  auto fq = tracers.fq;
+  using policy_t = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<5>>;
+  policy_t p ({0,0,0,0,0}, {nelem, qsize, NP, NP, NUM_PHYSICAL_LEV});
+  Kokkos::parallel_for(p, KOKKOS_LAMBDA (int ie, int iq, int ip, int jp, int k) {
+    fq(ie,iq,ip,jp,k/VECTOR_SIZE)[k%VECTOR_SIZE] = trc_mid(ie,iq,ip,jp,k);
+  });
 }
 
 } // anonymous namespace
@@ -79,6 +126,10 @@ void get_forcing_impl (nb::ndarray<double>& arr, const nb::str& name)
 
   const std::string n(name.c_str());
   const int which = name_to_flag(n);
+  if (which == flag_fq) {
+    get_fq_impl<ST>(arr);
+    return;
+  }
   check_forcing_shape(arr, nelem, which);
   assert ((int)arr.dtype().bits == 64);
 
@@ -89,6 +140,7 @@ void get_forcing_impl (nb::ndarray<double>& arr, const nb::str& name)
   auto fm      = forcing.m_fm;
   auto fvtheta = forcing.m_fvtheta;
   auto fphi    = forcing.m_fphi;
+  auto ft      = forcing.m_ft;
 
   const int nlev = (which == flag_fphi) ? NUM_INTERFACE_LEV : NUM_PHYSICAL_LEV;
   using policy_t = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>;
@@ -109,6 +161,8 @@ void get_forcing_impl (nb::ndarray<double>& arr, const nb::str& name)
         scl_mid(ie,ip,jp,k) = ADValue(fm(ie,2,ip,jp,lev)[vec]); break;
       case flag_fvtheta:
         scl_mid(ie,ip,jp,k) = ADValue(fvtheta(ie,ip,jp,lev)[vec]); break;
+      case flag_ft:
+        scl_mid(ie,ip,jp,k) = ADValue(ft(ie,ip,jp,lev)[vec]); break;
       case flag_fphi:
         scl_int(ie,ip,jp,k) = ADValue(fphi(ie,ip,jp,lev)[vec]); break;
       default:
@@ -127,6 +181,10 @@ void set_forcing_impl (const nb::ndarray<double>& arr, const nb::str& name)
 
   const std::string n(name.c_str());
   const int which = name_to_flag(n);
+  if (which == flag_fq) {
+    set_fq_impl<ST>(arr);
+    return;
+  }
   check_forcing_shape(arr, nelem, which);
   assert ((int)arr.dtype().bits == 64);
 
@@ -137,6 +195,7 @@ void set_forcing_impl (const nb::ndarray<double>& arr, const nb::str& name)
   auto fm      = forcing.m_fm;
   auto fvtheta = forcing.m_fvtheta;
   auto fphi    = forcing.m_fphi;
+  auto ft      = forcing.m_ft;
 
   const int nlev = (which == flag_fphi) ? NUM_INTERFACE_LEV : NUM_PHYSICAL_LEV;
   using policy_t = Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<4>>;
@@ -157,6 +216,8 @@ void set_forcing_impl (const nb::ndarray<double>& arr, const nb::str& name)
         fm(ie,2,ip,jp,lev)[vec] = scl_mid(ie,ip,jp,k); break;
       case flag_fvtheta:
         fvtheta(ie,ip,jp,lev)[vec] = scl_mid(ie,ip,jp,k); break;
+      case flag_ft:
+        ft(ie,ip,jp,lev)[vec] = scl_mid(ie,ip,jp,k); break;
       case flag_fphi:
         fphi(ie,ip,jp,lev)[vec] = scl_int(ie,ip,jp,k); break;
       default:
@@ -178,6 +239,7 @@ void set_forcing_value_impl (const double value, const nb::str& name)
   auto fm      = forcing.m_fm;
   auto fvtheta = forcing.m_fvtheta;
   auto fphi    = forcing.m_fphi;
+  auto ft      = forcing.m_ft;
 
   const auto A = Kokkos::ALL();
   ST v (value);
@@ -194,6 +256,10 @@ void set_forcing_value_impl (const double value, const nb::str& name)
       Kokkos::deep_copy(fvtheta, v); break;
     case flag_fphi:
       Kokkos::deep_copy(fphi, v); break;
+    case flag_ft:
+      Kokkos::deep_copy(ft, v); break;
+    case flag_fq:
+      Kokkos::deep_copy(c.get<TracersST<ST>>().fq, v); break;
     default:
       EKAT_ERROR_MSG("Unsupported value for 'which' in set_forcing_value.\n");
   }

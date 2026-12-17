@@ -267,7 +267,10 @@ if (NOT HOMMEXX_ENABLE_FWD_SENS)
   thetal_cxx_unit_test (gllfvremap_ut
     CXX_SRCS ${THETA_UT_DIR}/gllfvremap_ut.cpp
     F90_SRCS ${THETA_UT_DIR}/gllfvremap_interface.F90)
-  cxx_unit_test_add_test(gllfvremap_planar_ut gllfvremap_ut ${NUM_CPUS} "hommexx -planar")
+  # NOTE: there is no file-scope NUM_CPUS anymore (thetal_cxx_unit_test computes
+  # its rank count internally), so pass the count explicitly. 1 matches the
+  # rank count gllfvremap_ut_test gets by default.
+  cxx_unit_test_add_test(gllfvremap_planar_ut gllfvremap_ut 1 "hommexx -planar")
 endif()
 
 # EkatCreateUnitTest is now included earlier in this file (see above, near
@@ -383,6 +386,17 @@ if (HOMMEXX_ENABLE_FAD_TYPES)
     )
     EkatCreateUnitTest ("vertical_remap_adjoint_ut"
       SOURCES "${VERTICAL_REMAP_ADJOINT_SOURCES}"
+      LIBS thetal_kokkos_ut_lib
+      LABELS AMDIS
+    )
+
+    # Test the adjoint of tracers_forcing, alone and composed with
+    # states_forcing_adj, against the DpFad-typed fwd code, and with finite differences
+    # (dry/moist, hydrostatic/NH, all branches of the qdp>=0 clip). Like the other adjoints,
+    # it works on the Real-typed objects in the Context, so ScalarValue must be Real.
+    # Note: tracers_forcing_adj.cpp is in the theta-l library (thetal_kokkos_ut_lib).
+    EkatCreateUnitTest ("tracers_forcing_adjoint_ut"
+      SOURCES tracers_forcing_adjoint_ut.cpp
       LIBS thetal_kokkos_ut_lib
       LABELS AMDIS
     )
