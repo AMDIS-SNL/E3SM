@@ -7,8 +7,8 @@
 // Adjoint of ForcingFunctor::states_forcing (the momentum/vtheta/phi half of
 // ForcingFunctor's forward pass): deposits dJ/d(fm) directly (fm is applied
 // to the state verbatim), plus dJ/d(fvtheta) and dJ/d(fphi) (intermediate
-// quantities produced from ft by tracers_forcing, whose own adjoint is not
-// implemented yet).
+// quantities produced from ft and fq by tracers_forcing; the adjoint of that,
+// tracers_forcing_adj, consumes them and is tested in tracers_forcing_adjoint_ut).
 //
 // states_forcing is an exactly affine map (no bias term) of
 // (state(np1), forcing) -> state(np1), so two independent checks are used:
@@ -207,7 +207,10 @@ TEST_CASE("forcing_adjoint_states", "forcing_adjoint") {
   }
 
   SECTION ("finite-difference check") {
-    const Real eps = 1e-6;
+    // states_forcing is affine, so the central difference has no truncation error
+    // for any step: use a large one, so that the round-off in J(+-eps) (~1e-16*|J|/eps,
+    // with |J| dominated by the large state values) doesn't swamp dJ.
+    const Real eps = 1.0;
 
     state.randomize(seed,hv);
     forcing.randomize(seed+1);

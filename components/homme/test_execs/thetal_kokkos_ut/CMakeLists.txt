@@ -389,5 +389,16 @@ if (HOMMEXX_ENABLE_FAD_TYPES)
       LIBS thetal_kokkos_ut_lib
       LABELS AMDIS
     )
+
+    # Test the adjoint of tracers_forcing, alone and composed with
+    # states_forcing_adj, against the DpFad-typed fwd code, and with finite differences
+    # (dry/moist, hydrostatic/NH, all branches of the qdp>=0 clip). Like the other adjoints,
+    # it works on the Real-typed objects in the Context, so ScalarValue must be Real.
+    # Note: tracers_forcing_adj.cpp is in the theta-l library (thetal_kokkos_ut_lib).
+    EkatCreateUnitTest ("tracers_forcing_adjoint_ut"
+      SOURCES tracers_forcing_adjoint_ut.cpp
+      LIBS thetal_kokkos_ut_lib
+      LABELS AMDIS
+    )
   endif()
 endif()

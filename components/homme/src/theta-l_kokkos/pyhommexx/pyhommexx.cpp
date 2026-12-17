@@ -89,14 +89,18 @@ NB_MODULE (pyhommexx,m) {
 
   // Forcing handling
   m.def("get_forcing",&get_forcing,
-      "Retrieves a forcing array from ElementsForcingST<ST>.\n"
-      "Recognized names: fm (vector), fm_x/fm_y/fm_z (scalar components), fvtheta, fphi.\n"
-      "fphi is at interfaces; the rest are at midpoints.",
+      "Retrieves a forcing array from ElementsForcingST<ST> (or TracersST<ST>, for fq).\n"
+      "Recognized names: fm (vector), fm_x/fm_y/fm_z (scalar components), fvtheta, fphi,\n"
+      "ft (temperature), fq (tracers, shape (nelem,qsize,np,np,nlev)).\n"
+      "fphi is at interfaces; the rest are at midpoints.\n"
+      "Note: in apply_cam_forcing (standalone build), tracers_forcing computes fvtheta and\n"
+      "fphi from ft and fq, overwriting whatever was set from Python.",
         nb::arg("arr"),
         nb::arg("name"),
         nb::arg("dtype") = "real");
   m.def("set_forcing",&set_forcing,
-      "Writes a forcing array into ElementsForcingST<ST>.\n"
+      "Writes a forcing array into ElementsForcingST<ST> (or TracersST<ST>, for fq).\n"
+      "Same names and shapes as get_forcing.\n"
       "Values persist across forward()/apply_dynamics_forcing() calls until overwritten.",
         nb::arg("arr"),
         nb::arg("name"),
