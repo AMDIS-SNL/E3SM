@@ -41,6 +41,9 @@ nb::dict get_params()
   params["nu"] = s.nu;
   params["ne"] = s.ne;
   params["ftype"] = etoi(s.ftype);
+#ifdef HOMMEXX_ENABLE_FAD_TYPES
+  params["dp_sfad_size"] = HOMMEXX_DP_SFAD_SIZE;
+#endif
 
   return params;
 }

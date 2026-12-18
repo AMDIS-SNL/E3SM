@@ -144,13 +144,22 @@ Python driver (numpy; add `python/` to `sys.path`):
     out = chain.forward({'fm':fm,'ft':ft,'fq':fq})  # state after the chain: u,v,w,vtheta_dp,phi,dp,qdp,qv
     dJdF, dJdx0 = chain.backward(seeds)              # seeds: dJ/d(out), any subset of the keys
 
-`backward` leaves the model at the end of the chain. With torch installed, `homme_chain(chain,fm,ft,fq)`
+`backward` leaves the model at the end of the chain.
+
+`chain.tangent(F, dF, dx0)` is the forward-mode counterpart: it runs the chain on the `dpfad` objects
+(`forward(dt,'dpfad')`, i.e., `prim_run_subcycle_eulerian<DpFadType>`) and returns the outputs and their
+derivatives along `dF` and the initial-state directions `dx0` (keys: state names, `ps`, `qdp`, `qv`). It
+needs `enable_scalar_type('dpfad')` before `model_init`, which then also creates the `dpfad` vertical
+remap and shares the reference states (used by the hyperviscosity) with the `dpfad` state. The derivative
+seeds use `set_state_var_dp_sens`, `set_qdp_dp_sens` and `set_forcing_dp_sens`; `get_state_var_dp_sens`
+takes a time slice (`tl`, np1 by default; a `forward` call leaves its result at n0). With torch installed, `homme_chain(chain,fm,ft,fq)`
 (a `torch.autograd.Function`) returns the outputs as tensors, so that `J.backward()` runs the reverse
 sweep and puts `dJ/dF` in the gradients of `fm, ft, fq` (and from there into the NN's weights).
 
 Tests, run by ctest (label `pyhommexx`) if numpy and mpi4py are found: `tests/test_adjoint_chain.py`
 (finite-difference checks of dJ/dF and dJ/d(initial state), dry and moist, both schedules), and
-`tests/test_adjoint_chain_torch.py` (the `autograd.Function`, with a minimal NN; skipped without torch).
+`tests/test_adjoint_chain_torch.py` (the `autograd.Function`, with a minimal NN; skipped without torch),
+and `tests/test_adjoint_chain_tangent.py` (dot-product test of the adjoint against `chain.tangent`).
 Finite-difference checks need smooth perturbations (see above) and tracers away from 0: the
 tracers limiter makes the chain non-differentiable where tracers vanish, as in the `jw_baroclinic`
 initial condition (the tests replace its tracers with smooth positive ones).

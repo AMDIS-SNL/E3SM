@@ -87,6 +87,8 @@ if (HOMMEXX_ENABLE_FAD_TYPES AND EXISTS ${PYHOMMEXX_VCOORD_DIR}/sabm-${PYHOMMEXX
     pyhommexx_add_test (pyhommexx_adjoint_chain_moist      test_adjoint_chain.py --ftype 0 --moist)
     pyhommexx_add_test (pyhommexx_adjoint_chain_moist_ftype2 test_adjoint_chain.py --ftype 2 --moist)
     pyhommexx_add_test (pyhommexx_adjoint_chain_noforcing  test_adjoint_chain.py --ftype -1 --moist)
+    pyhommexx_add_test (pyhommexx_adjoint_chain_tangent_dry   test_adjoint_chain_tangent.py --ftype 0)
+    pyhommexx_add_test (pyhommexx_adjoint_chain_tangent_moist test_adjoint_chain_tangent.py --ftype 0 --moist)
     # Skipped (return code 77) if torch is not installed
     pyhommexx_add_test (pyhommexx_adjoint_chain_torch test_adjoint_chain_torch.py --ftype 0 --moist)
     set_tests_properties (pyhommexx_adjoint_chain_torch PROPERTIES SKIP_RETURN_CODE 77)

@@ -44,7 +44,16 @@ NB_MODULE (pyhommexx,m) {
         nb::arg("name"),
         nb::arg("dtype") = "real",
         nb::arg("tl") = 1);
-  m.def("get_state_var_dp_sens",&get_state_var_dp_sens);
+  m.def("get_state_var_dp_sens",&get_state_var_dp_sens,
+      "Copies the derivs of a dpfad state variable into arr, of the shape of get_state_var plus a trailing\n"
+      "dimension of size DP_SFAD_SIZE ('dp_sfad_size' in get_params), at the given time slice (-1: nm1,\n"
+      "0: n0, 1: np1, the default). qv is the first tracer's Q (no time slices).",
+        nb::arg("arr"), nb::arg("name"), nb::arg("tl") = 1);
+  m.def("set_state_var_dp_sens",&set_state_var_dp_sens,
+      "Sets the derivs of a dpfad state variable from arr (shapes as in get_state_var_dp_sens; for 'ps',\n"
+      "(nelem,np,np,DP_SFAD_SIZE)), at the given time slice (default: n0). Values are not modified.\n"
+      "Names: u, v, vtheta_dp, dp, w, phi, qv, ps.",
+        nb::arg("arr"), nb::arg("name"), nb::arg("tl") = 0);
   m.def("get_prim_step_qdp_slots",&get_prim_step_qdp_slots,
       "Returns (in,out): the qdp slots prim_step will read the tracers from, and write them to.\n"
       "Only valid BEFORE calling prim_step (afterward, the TimeLevel has been updated, and these\n"
@@ -116,6 +125,14 @@ NB_MODULE (pyhommexx,m) {
         nb::arg("value"),
         nb::arg("name"),
         nb::arg("dtype") = "real");
+  m.def("get_forcing_dp_sens",&get_forcing_dp_sens,
+      "Copies the derivs of a dpfad forcing array (fm, fm_x/y/z, ft, fq) into arr, of the shape of\n"
+      "get_forcing plus a trailing dimension of size DP_SFAD_SIZE.",
+        nb::arg("arr"), nb::arg("name"));
+  m.def("set_forcing_dp_sens",&set_forcing_dp_sens,
+      "Sets the derivs of a dpfad forcing array (fm, fm_x/y/z, ft, fq) from arr (shapes as in\n"
+      "get_forcing_dp_sens). Values are not modified: call set_forcing first (it resets the derivs).",
+        nb::arg("arr"), nb::arg("name"));
   m.def("apply_dynamics_forcing",&apply_dynamics_forcing,
       "Apply the (non-tracer) forcing arrays to the state at tl.n0 in-place:\n"
       "  u,v,w      += dt * fm\n"
@@ -132,7 +149,11 @@ NB_MODULE (pyhommexx,m) {
       "Runs a named functor with the given parameters and scalar type.\n"
       "The dtype arg specifies which instantiation of the functor to use",
         nb::arg("name"), nb::arg("params"), nb::arg("dtype") = "real");
-  m.def("forward",&forward);
+  m.def("forward",&forward,
+      "Runs one prim_run_subcycle_c call (dt is the dynamics time step). For dtype='dpfad', its Eulerian\n"
+      "branch on the dpfad objects (forcing with ftype 0/2, rsplit prim_steps, remap), without diagnostics.\n"
+      "The time levels are shared by all scalar types.",
+        nb::arg("dt"), nb::arg("dtype") = "real");
   m.def("prim_step",&prim_step,
       "Runs prim_step(dt) on the objects with the given scalar type: dt_tracer_factor dynamics steps\n"
       "followed by one tracers step. Time levels are updated as in the drivers (no dynamics levels rotation\n"

@@ -30,7 +30,8 @@ void get_dyn_latlon (nb::ndarray<double>& lat,
 
 // State handling utils
 void get_state_var (nb::ndarray<double>& arr, const nb::str& name, const nb::str& dtype, const int tl);
-void get_state_var_dp_sens (nb::ndarray<double>& arr, const nb::str& name);
+void get_state_var_dp_sens (nb::ndarray<double>& arr, const nb::str& name, const int tl);
+void set_state_var_dp_sens (const nb::ndarray<double>& arr, const nb::str& name, const int tl);
 void set_state_var (const nb::ndarray<double>& arr, const nb::str& name, const nb::str& dtype, const int tl);
 void set_state_var_value (const double value, const nb::str& name, const nb::str& dtype, const int tl);
 void init_dp3d_from_ps ();
@@ -64,6 +65,8 @@ void perturb_state_var (const nb::str& name,
 void get_forcing (nb::ndarray<double>& arr, const nb::str& name, const nb::str& dtype);
 void set_forcing (const nb::ndarray<double>& arr, const nb::str& name, const nb::str& dtype);
 void set_forcing_value (const double value, const nb::str& name, const nb::str& dtype);
+void get_forcing_dp_sens (nb::ndarray<double>& arr, const nb::str& name);
+void set_forcing_dp_sens (const nb::ndarray<double>& arr, const nb::str& name);
 
 // Apply the (states, i.e. non-tracer) forcing arrays to the state at tl.n0.
 // Equivalent to CamForcing.cpp's apply_cam_forcing_dynamics for Real, and
@@ -73,7 +76,9 @@ void apply_dynamics_forcing (const double dt, const nb::str& dtype);
 // Init/run a functor or the whole model
 void run_functor(const nb::str& name,const nb::dict& params,const nb::str& dtype);
 void model_init ();
-void forward(const double dt);
+// One prim_run_subcycle_c call. For dtype!=real, its Eulerian branch on the ST-typed objects (as
+// prim_run_subcycle_eulerian<ST>, plus the final dynamics levels update), without diagnostics.
+void forward(const double dt, const nb::str& dtype);
 
 // One call to prim_step (dt_tracer_factor dynamics steps, followed by a tracers step), on the
 // objects of the given scalar type. The time levels of the TimeLevel in the Context are updated

@@ -11,8 +11,9 @@ so HOMME only needs the adjoint of one call (pyhommexx.prim_run_subcycle_adj), w
 returns dJ/d(forcing applied in that call); the weighting and the sum are done here.
 
 The forward run keeps one in-memory checkpoint per call (taken right before it), and the
-reverse sweep runs the calls' adjoints from the last to the first. Only the real (double)
-scalar type is used.
+reverse sweep runs the calls' adjoints from the last to the first, on the real (double)
+objects. tangent() is the forward-mode counterpart (Jacobian-vector product), on the dpfad
+objects, e.g. for dot-product tests of the adjoint.
 """
 
 import numpy as np
@@ -38,6 +39,7 @@ class ForcingChain:
         chain = ForcingChain(pyhommexx, dt, weights)
         out = chain.forward(F)            # F, out: dicts of numpy arrays
         dJdF, dJdx0 = chain.backward(seeds)
+        out, dout = chain.tangent(F, dF, dx0)   # needs the dpfad scalar type
     """
 
     def __init__(self, ph, dt, weights):
@@ -179,6 +181,66 @@ class ForcingChain:
         ph.prim_run_subcycle_checkpoint_restore(self.num_calls)
         self._set_forcing(self._F, self.weights[-1])
         return dJdF, dJdx0
+
+    # ------------------------------------------------------------------ tangent
+    def tangent(self, F, dF, dx0=None):
+        """Forward-mode derivative of the chain from the current live state, along dF and dx0.
+
+        Runs the M calls on the dpfad objects (pyhommexx.forward(dt,'dpfad')), starting from a copy
+        of the real state, with forcing w_m*F and its derivative w_m*dF in call m. dx0: optional
+        dict of derivatives of the initial state, with keys among STATE_NAMES, 'ps', 'qdp' (at the
+        slot the first call reads) and 'qv' (Q of the first tracer). Returns (out, dout): the
+        outputs (dict as in get_outputs, from the dpfad values) and their derivatives.
+        Requires enable_scalar_type('dpfad') before model_init. Like forward, it leaves the model
+        at the end of the chain (the real state is overwritten with the dpfad values).
+        No checkpoints are taken.
+        """
+        ph = self.ph
+        F = self._check_forcing(F)
+        dF = self._check_forcing(dF)
+        nder = ph.get_params()["dp_sfad_size"]
+
+        def with_der(a):
+            d = np.zeros(a.shape + (nder,))
+            d[..., 0] = a
+            return d
+
+        # Initial values (derivatives reset to 0), and derivatives
+        ph.copy_state("real", "dpfad")
+        slot_in, _ = ph.get_prim_run_subcycle_qdp_slots()
+        for n, d in (dx0 or {}).items():
+            d = np.ascontiguousarray(d, dtype=np.float64)
+            if n == "qdp":
+                ph.set_qdp_dp_sens(with_der(d), slot_in)
+            elif n in STATE_NAMES or n in ("ps", "qv"):
+                ph.set_state_var_dp_sens(with_der(d), n, 0)
+            else:
+                raise ValueError(f"ForcingChain.tangent: unknown initial-state derivative '{n}'")
+
+        for w in self.weights:
+            for n in FORCING_NAMES:
+                ph.set_forcing(np.ascontiguousarray(w * F[n]), n, "dpfad")
+                ph.set_forcing_dp_sens(with_der(w * dF[n]), n)
+            ph.forward(self.dt, "dpfad")
+
+        out, dout = {}, {}
+        for n in STATE_NAMES + ("qv",):
+            shape = self.output_shapes[n]
+            out[n] = np.zeros(shape)
+            ph.get_state_var(out[n], n, "dpfad", 0)
+            d = np.zeros(shape + (nder,))
+            ph.get_state_var_dp_sens(d, n, 0)
+            dout[n] = d[..., 0]
+        slot, _ = ph.get_prim_run_subcycle_qdp_slots()
+        out["qdp"] = np.zeros(self.output_shapes["qdp"])
+        ph.get_qdp(out["qdp"], "dpfad", slot)
+        d = np.zeros(self.output_shapes["qdp"] + (nder,))
+        ph.get_qdp_dp_sens(d, slot)
+        dout["qdp"] = d[..., 0]
+
+        # The time levels have moved to the end of the chain: bring the real state there too
+        ph.copy_state("dpfad", "real")
+        return out, dout
 
     # ------------------------------------------------------------------ helpers
     def _check_forcing(self, F):

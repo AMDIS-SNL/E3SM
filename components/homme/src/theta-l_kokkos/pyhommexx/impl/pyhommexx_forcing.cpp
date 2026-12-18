@@ -274,6 +274,82 @@ void apply_dynamics_forcing_impl (const double dt)
   ff.states_forcing(dt, tl.n0);
 }
 
+// Derivatives of the dpfad forcing (fm, fm_x/y/z, ft, fq), with a trailing dimension of
+// size DP_SFAD_SIZE. Values are not modified (set them first with set_forcing: it resets them).
+template<bool ToPy>
+void forcing_dp_sens (const nb::ndarray<double>& arr, const nb::str& name)
+{
+#ifdef HOMMEXX_ENABLE_FAD_TYPES
+  using ST = DpFadType;
+  constexpr int N = HOMMEXX_DP_SFAD_SIZE;
+  const auto& c = Context::singleton();
+  const auto& forcing = c.get<ElementsForcingST<ST>>();
+  const auto& tracers = c.get<TracersST<ST>>();
+  const int nelem = forcing.num_elems();
+  const int qsize = tracers.num_tracers();
+
+  const std::string n(name.c_str());
+  const int which = name_to_flag(n);
+  EKAT_REQUIRE_MSG (which==flag_fm or which==flag_fm_x or which==flag_fm_y or which==flag_fm_z or
+                    which==flag_ft or which==flag_fq,
+      "[pyhommexx::(get|set)_forcing_dp_sens] Error! Supported names: fm, fm_x, fm_y, fm_z, ft, fq.\n");
+  std::vector<int> shape = {nelem,NP,NP,NUM_PHYSICAL_LEV,N};
+  if (which==flag_fm) shape.insert(shape.begin()+1,3);
+  if (which==flag_fq) shape.insert(shape.begin()+1,qsize);
+  EKAT_REQUIRE_MSG (arr.ndim()==shape.size(),
+      "[pyhommexx::(get|set)_forcing_dp_sens] Error! Wrong rank (shapes of get_forcing, plus DP_SFAD_SIZE).\n");
+  for (size_t i=0; i<shape.size(); ++i) {
+    EKAT_REQUIRE_MSG (static_cast<int>(arr.shape(i))==shape[i],
+        "[pyhommexx::(get|set)_forcing_dp_sens] Error! Wrong shape (shapes of get_forcing, plus DP_SFAD_SIZE).\n");
+  }
+  EKAT_REQUIRE_MSG ((int)arr.dtype().bits==64,
+      "[pyhommexx::(get|set)_forcing_dp_sens] Error! The array must have dtype float64.\n");
+
+  // A 3-index "leading" dimension covers fm (3 components), fq (qsize tracers), and the scalars (1)
+  const int nlead = which==flag_fm ? 3 : (which==flag_fq ? qsize : 1);
+  const int comp0 = which==flag_fm_y ? 1 : (which==flag_fm_z ? 2 : 0);
+  auto fm = forcing.m_fm;
+  auto ft = forcing.m_ft;
+  auto fq = tracers.fq;
+  ExecViewUnmanaged<double******> a (vp2dp(arr.data()),nelem,nlead,NP,NP,NUM_PHYSICAL_LEV,N);
+  using policy_t = Kokkos::MDRangePolicy<ExecSpace,Kokkos::Rank<5>>;
+  policy_t p ({0,0,0,0,0},{nelem,nlead,NP,NP,NUM_PHYSICAL_LEV});
+  Kokkos::parallel_for(p,KOKKOS_LAMBDA (int ie, int il, int ip, int jp, int k) {
+    const int lev = k / VECTOR_SIZE;
+    const int vec = k % VECTOR_SIZE;
+    for (int d=0; d<N; ++d) {
+      ST* x;
+      if (which==flag_ft) {
+        x = &ft(ie,ip,jp,lev)[vec];
+      } else if (which==flag_fq) {
+        x = &fq(ie,il,ip,jp,lev)[vec];
+      } else {
+        x = &fm(ie,comp0+il,ip,jp,lev)[vec];
+      }
+      if constexpr (ToPy) {
+        a(ie,il,ip,jp,k,d) = x->fastAccessDx(d);
+      } else {
+        x->fastAccessDx(d) = a(ie,il,ip,jp,k,d);
+      }
+    }
+  });
+  Kokkos::fence();
+#else
+  (void)arr; (void)name;
+  EKAT_ERROR_MSG("[pyhommexx::(get|set)_forcing_dp_sens] Requires HOMMEXX_ENABLE_FAD_TYPES=ON.\n");
+#endif
+}
+
+void get_forcing_dp_sens (nb::ndarray<double>& arr, const nb::str& name)
+{
+  forcing_dp_sens<true>(arr,name);
+}
+
+void set_forcing_dp_sens (const nb::ndarray<double>& arr, const nb::str& name)
+{
+  forcing_dp_sens<false>(arr,name);
+}
+
 void get_forcing (nb::ndarray<double>& arr, const nb::str& name, const nb::str& dtype)
 {
   const std::string dtype_str(dtype.c_str());
