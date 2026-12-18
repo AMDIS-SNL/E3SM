@@ -102,3 +102,48 @@ the limiter clipping about a third of the points). When they do not, they can di
 (`pyhomme/test_prim_step_adjoint.py` in the pyhommexx repo did, with independent random directions).
 
 The adjoint seeds (covectors, `set_adj_state_var`, `set_adj_qdp`) can be anything.
+
+## Adjoint of chained `forward` calls, and dJ/dF for a NN forcing
+
+A NN outputs the forcing `F = (fm, ft, fq)` once every M calls of `forward(dt)` (one
+`prim_run_subcycle_c` call each), and call m runs with `w_m * F`, for a schedule `w_1..w_M`. By
+linearity, `dJ/dF = sum_m w_m * dJ/d(forcing of call m)`, so HOMME provides the adjoint of one call,
+and the M-loop, the schedule and the sum are done in Python (`python/pyhommexx_chain`).
+
+C++ bindings (they need `enable_adjoint()`, `qsize>0`, `transport_alg=0`, and the configuration
+`Homme::prim_run_subcycle_adj` supports: ttype10, `limiter_option=9`, `nu_p=0`, `hypervis_scaling=0`,
+`nu_top<=0`, `rsplit>0`, a single rank):
+
+    pyhommexx.prim_run_subcycle_checkpoint_take(m)   # right before the m-th forward(dt) of the chain
+    pyhommexx.forward(dt)
+    ...
+    # seeds: dJ/d(state after the last call)
+    pyhommexx.set_adj_state_var(seed,'u'); pyhommexx.set_adj_qdp(seed_q); pyhommexx.set_adj_Q(seed_Q)
+    for m in reversed(range(M)):
+        pyhommexx.set_forcing(...)                   # the forcing call m used
+        pyhommexx.zero_forcing_adj()
+        pyhommexx.prim_run_subcycle_adj(dt,m)        # in place: adjoints now at the start of call m
+        pyhommexx.get_forcing_adj(out,'fm')          # dJ/d(forcing of call m); also 'ft', 'fq'
+
+The checkpoints (state, ps, qdp, Q and time levels) are kept in memory, one per call index, until
+`clear_prim_run_subcycle_checkpoints()`; `prim_run_subcycle_checkpoint_restore(m)` puts one back.
+The adjoint state has one more field than the dynamics state, `ps` (the remap outputs ps, and the
+moist forcing reads it). The adjoint Q matters only for tracer 0 in moist runs (the forcing reads it).
+`get_prim_run_subcycle_qdp_slots()` returns the qdp slot the next `forward` reads and the one it
+writes (the latter is the one the following call reads).
+
+Python driver (numpy; add `python/` to `sys.path`):
+
+    from pyhommexx_chain import ForcingChain
+    chain = ForcingChain(pyhommexx, dt, weights)     # e.g. [1,0,..,0] or [1/M,..,1/M]
+    out = chain.forward({'fm':fm,'ft':ft,'fq':fq})  # state after the chain: u,v,w,vtheta_dp,phi,dp,qdp,qv
+    dJdF, dJdx0 = chain.backward(seeds)              # seeds: dJ/d(out), any subset of the keys
+
+`backward` leaves the model at the end of the chain. With torch installed, `homme_chain(chain,fm,ft,fq)`
+(a `torch.autograd.Function`) returns the outputs as tensors, so that `J.backward()` runs the reverse
+sweep and puts `dJ/dF` in the gradients of `fm, ft, fq` (and from there into the NN's weights).
+
+Tests: `tests/test_adjoint_chain.py`, run by ctest (label `pyhommexx`) if numpy and mpi4py are found.
+Finite-difference checks need smooth perturbations (see above) and tracers away from 0: the
+tracers limiter makes the chain non-differentiable where tracers vanish, as in the `jw_baroclinic`
+initial condition (the tests replace its tracers with smooth positive ones).

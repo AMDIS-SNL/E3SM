@@ -46,6 +46,9 @@ NB_MODULE (pyhommexx,m) {
       "Returns (in,out): the qdp slots prim_step will read the tracers from, and write them to.\n"
       "Only valid BEFORE calling prim_step (afterward, the TimeLevel has been updated, and these\n"
       "are the current n0_qdp/np1_qdp).");
+  m.def("get_prim_run_subcycle_qdp_slots",&get_prim_run_subcycle_qdp_slots,
+      "Returns (in,out): the qdp slots the next forward(dt) (prim_run_subcycle_c) reads the tracers from, and\n"
+      "writes them to. Only valid BEFORE that call. The out slot is the in slot of the following call.");
   m.def("get_qdp",&get_qdp,
       "Copies qdp, at the given slot (0 or 1), of the given scalar type into arr, of shape (nelem,qsize,np,np,nlev).",
         nb::arg("arr"), nb::arg("dtype") = "real", nb::arg("slot"));
@@ -158,7 +161,7 @@ NB_MODULE (pyhommexx,m) {
   m.def("zero_adj_state",&zero_adj_state);
   m.def("get_adj_state_var",&get_adj_state_var,
       "Copies a field of the adjoint state into arr (same names/shapes as get_state_var).\n"
-      "Valid names: u, v, uv, vtheta_dp, dp, w, phi",
+      "Valid names: u, v, uv, vtheta_dp, dp, w, phi, ps (ps is used only by prim_run_subcycle_adj)",
         nb::arg("arr"), nb::arg("name"));
   m.def("prim_step_checkpoint_take",&prim_step_checkpoint_take,
       "Captures (Real-typed) dynamics state, qdp and time levels, as the start of the prim_step to be differentiated.\n"
@@ -175,6 +178,37 @@ NB_MODULE (pyhommexx,m) {
   m.def("set_adj_qdp",&set_adj_qdp,
       "Sets the adjoint qdp from arr, of shape (nelem,qsize,np,np,nlev).",
         nb::arg("arr"));
+  m.def("prim_run_subcycle_checkpoint_take",&prim_run_subcycle_checkpoint_take,
+      "Captures the (Real-typed) state, ps, qdp, Q and time levels as the entry of the icall-th call of the chain.\n"
+      "Call it right BEFORE the forward(dt) that prim_run_subcycle_adj(dt,icall) will differentiate.\n"
+      "Checkpoints are kept in memory, one per call index, until clear_prim_run_subcycle_checkpoints().",
+        nb::arg("icall"));
+  m.def("prim_run_subcycle_checkpoint_restore",&prim_run_subcycle_checkpoint_restore,
+      "Overwrites the live (Real-typed) state, ps, qdp, Q and time levels with the icall-th checkpoint.",
+        nb::arg("icall"));
+  m.def("get_num_prim_run_subcycle_checkpoints",&get_num_prim_run_subcycle_checkpoints);
+  m.def("clear_prim_run_subcycle_checkpoints",&clear_prim_run_subcycle_checkpoints);
+  m.def("prim_run_subcycle_adj",&prim_run_subcycle_adj,
+      "Applies the adjoint of the icall-th forward(dt) (one prim_run_subcycle_c call) in place: the adjoint state\n"
+      "(incl. 'ps'), adjoint qdp and adjoint Q go from dJ/d(after the call) to dJ/d(before the call), and\n"
+      "dJ/dfm, dJ/dft, dJ/dfq of the call are accumulated (+=) into the dJ/dF accumulator (see get_forcing_adj).\n"
+      "The forcing arrays (fm, ft, fq) must hold what the call used. The live Real state and time levels are\n"
+      "left at the beginning of the call. Requires nu_p=0, ttype10, limiter_option=9, transport_alg=0, rsplit>0,\n"
+      "hypervis_scaling=0, nu_top<=0, a single rank, and ftype -1, 0 or 2.",
+        nb::arg("dt"), nb::arg("icall"));
+  m.def("zero_adj_Q",&zero_adj_Q);
+  m.def("get_adj_Q",&get_adj_Q,
+      "Copies the adjoint Q (dJ/dQ) into arr, of shape (nelem,qsize,np,np,nlev).",
+        nb::arg("arr"));
+  m.def("set_adj_Q",&set_adj_Q,
+      "Sets the adjoint Q (dJ/dQ) from arr, of shape (nelem,qsize,np,np,nlev).",
+        nb::arg("arr"));
+  m.def("zero_forcing_adj",&zero_forcing_adj,
+      "Zeroes the dJ/dF accumulator (dJ/dfm, dJ/dft, dJ/dfq).");
+  m.def("get_forcing_adj",&get_forcing_adj,
+      "Copies a field of the dJ/dF accumulator into arr. Names (and shapes) as in get_forcing:\n"
+      "fm, fm_x, fm_y, fm_z, ft, fq.",
+        nb::arg("arr"), nb::arg("name"));
   m.def("set_adj_state_var",&set_adj_state_var,
       "Sets a field of the adjoint state from arr (same names/shapes as set_state_var).",
         nb::arg("arr"), nb::arg("name"));

@@ -44,6 +44,7 @@ void copy_state (const nb::str& from_dtype, const nb::str& to_dtype);
 // is only valid *before* calling prim_step (after it, the TimeLevel is already updated,
 // and the slots are the usual n0_qdp/np1_qdp).
 nb::tuple get_prim_step_qdp_slots ();
+nb::tuple get_prim_run_subcycle_qdp_slots ();
 void get_qdp (nb::ndarray<double>& arr, const nb::str& dtype, const int slot);
 void set_qdp (const nb::ndarray<double>& arr, const nb::str& dtype, const int slot);
 void get_qdp_dp_sens (nb::ndarray<double>& arr, const int slot);
@@ -89,7 +90,7 @@ void enable_adjoint ();
 void prim_advance_exp (const double dt, const bool compute_diagnostics, const nb::str& dtype);
 void prim_advance_adj (const double dt);
 
-// Adjoint state utils. Recognized names: u, v, uv, vtheta_dp, dp, w, phi
+// Adjoint state utils. Recognized names: u, v, uv, vtheta_dp, dp, w, phi, ps
 void zero_adj_state ();
 void get_adj_state_var (nb::ndarray<double>& arr, const nb::str& name);
 void set_adj_state_var (nb::ndarray<double>& arr, const nb::str& name);
@@ -108,6 +109,30 @@ void prim_step_adj (const double dt);
 void zero_adj_qdp ();
 void get_adj_qdp (nb::ndarray<double>& arr);
 void set_adj_qdp (const nb::ndarray<double>& arr);
+
+// Adjoint of a chain of prim_run_subcycle_c calls (forward(dt)), one call at a time, for the
+// standalone forcing F=(fm,ft,fq). Requires enable_adjoint() (with qsize>0, transport_alg=0)
+// and a build with HOMMEXX_ENABLE_FAD_TYPES=ON. See Homme::prim_run_subcycle_adj for the
+// supported configuration.
+//  - prim_run_subcycle_checkpoint_take(i) must be called right BEFORE the i-th forward(dt) of the
+//    chain. The checkpoints are kept in memory, one per call, until cleared.
+//  - prim_run_subcycle_adj(dt,i) maps the adjoint state (incl. ps), the adjoint qdp and the
+//    adjoint Q from dJ/d(after call i) to dJ/d(before call i), in place, and accumulates (+=)
+//    dJ/dfm, dJ/dft and dJ/dfq of call i into the dJ/dF accumulator. The forcing arrays must
+//    hold what call i used. On exit, the live Real state and time levels are those at the
+//    beginning of call i.
+// The adjoint Q has the shape of the adjoint qdp. get_forcing_adj takes fm, fm_x, fm_y, fm_z,
+// ft and fq, with the shapes of get_forcing.
+void prim_run_subcycle_checkpoint_take (const int icall);
+void prim_run_subcycle_checkpoint_restore (const int icall);
+int  get_num_prim_run_subcycle_checkpoints ();
+void clear_prim_run_subcycle_checkpoints ();
+void prim_run_subcycle_adj (const double dt, const int icall);
+void zero_adj_Q ();
+void get_adj_Q (nb::ndarray<double>& arr);
+void set_adj_Q (const nb::ndarray<double>& arr);
+void zero_forcing_adj ();
+void get_forcing_adj (nb::ndarray<double>& arr, const nb::str& name);
 
 } // namespace pyhommexx
 

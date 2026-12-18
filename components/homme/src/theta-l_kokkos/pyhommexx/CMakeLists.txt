@@ -56,3 +56,37 @@ nanobind_add_module(pyhommexx
 
 target_link_libraries(pyhommexx PUBLIC ${hommeLib})
 target_include_directories(pyhommexx PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+# Tests of the Python driver of chained forward calls and its adjoint (pyhommexx_chain).
+# They need the adjoint (Fad types), numpy and mpi4py, and the vertical coordinate files
+# for PYHOMMEXX_NLEV. Each test runs in its own folder (it writes its namelist there).
+set (PYHOMMEXX_VCOORD_DIR ${HOMME_SOURCE_DIR}/test/vcoord)
+if (HOMMEXX_ENABLE_FAD_TYPES AND EXISTS ${PYHOMMEXX_VCOORD_DIR}/sabm-${PYHOMMEXX_NLEV}.ascii)
+  execute_process(
+    COMMAND "${Python_EXECUTABLE}" -c "import numpy, mpi4py"
+    RESULT_VARIABLE PYHOMMEXX_TEST_DEPS_MISSING OUTPUT_QUIET ERROR_QUIET)
+  if (PYHOMMEXX_TEST_DEPS_MISSING)
+    message (STATUS "pyhommexx: numpy or mpi4py not found, the pyhommexx tests are disabled")
+  else ()
+    macro (pyhommexx_add_test name script)
+      set (_dir ${CMAKE_CURRENT_BINARY_DIR}/tests/${name})
+      file (MAKE_DIRECTORY ${_dir})
+      add_test (NAME ${name}
+        COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/${script}
+                --pyhommexx-dir ${CMAKE_CURRENT_BINARY_DIR}
+                --chain-dir ${CMAKE_CURRENT_SOURCE_DIR}/python
+                --vcoord-dir ${PYHOMMEXX_VCOORD_DIR}
+                --nlev ${PYHOMMEXX_NLEV}
+                ${ARGN}
+        WORKING_DIRECTORY ${_dir})
+      set_tests_properties (${name} PROPERTIES LABELS "pyhommexx"
+        ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests;PYTHONDONTWRITEBYTECODE=1")
+    endmacro ()
+
+    pyhommexx_add_test (pyhommexx_adjoint_chain_dry   test_adjoint_chain.py)
+    pyhommexx_add_test (pyhommexx_adjoint_chain_moist test_adjoint_chain.py --moist)
+  endif ()
+else ()
+  message (STATUS "pyhommexx: the pyhommexx tests need HOMMEXX_ENABLE_FAD_TYPES=ON and "
+                  "test/vcoord/sabm-${PYHOMMEXX_NLEV}.ascii")
+endif ()
