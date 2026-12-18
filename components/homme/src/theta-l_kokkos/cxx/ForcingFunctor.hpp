@@ -107,7 +107,12 @@ public:
     const auto& p = c.get<SimulationParams>();
 
     m_hydrostatic = p.theta_hydrostatic_mode;
-    m_qsize = p.qsize;
+    // Only force the tracers that are actually there. In a run, the Tracers have
+    // exactly qsize tracers, so this is just qsize. But tracers_forcing_adj replays
+    // the fwd on Dx-Fad Tracers holding only the first tracer (see tracers_forcing_adj.cpp).
+    // m_qsize must match m_num_tracers, since the TagTracers policy has
+    // m_num_tracer_elems*m_num_tracers teams, decoded as (ie,iq) using m_qsize.
+    m_qsize = std::min(p.qsize,m_num_tracers);
 
     m_adjust_ps = (p.dt_remap_factor == 0);
 
@@ -228,6 +233,9 @@ public:
   // On entry, lambda holds dJ/d(state(np1) after states_forcing ran); on
   // exit, it holds dJ/d(state(np1) before states_forcing ran). dJ_dforcing
   // accumulates (+=, not overwrites) dJ/d(fm), dJ/d(fvtheta), dJ/d(fphi).
+  // In apply_cam_forcing, fvtheta and fphi are computed by tracers_forcing, so
+  // the next step of the reverse is tracers_forcing_adj (tracers_forcing_adj.hpp),
+  // which consumes dJ/d(fvtheta), dJ/d(fphi) and gives dJ/d(ft), dJ/d(fq).
   // fm, fvtheta and fphi are exactly the tendencies states_forcing itself
   // reads, so dJ_dforcing is deliberately just an ElementsForcingST<ST> (the
   // same type/shape as the forcing it differentiates) rather than a new
@@ -391,40 +399,55 @@ public:
     Kokkos::fence();
   }
 
+  // The clip that keeps qdp>=0 when applying the tracer forcing (adjustment=false):
+  // given the raw increment fqdt=dt*fq and qdp, the applied increment is
+  //   Inactive: fqdt         (qdp+fqdt>=0, or fqdt>=0)
+  //   Zero    : 0            (qdp+fqdt<0, fqdt<0, and qdp<0)
+  //   NegQdp  : -qdp         (qdp+fqdt<0, fqdt<0, and qdp>=0; i.e., qdp is set to 0)
+  // NOTE: tracers_forcing_adj (tracers_forcing_adj.cpp) differentiates this by hand for the
+  //       tracers it does not run through Dx-Fad, using fqdt_clip_branch. If you change the
+  //       clip here, update that code too.
+  enum class FqdtClip { Inactive, Zero, NegQdp };
+
+  template<typename T>
   KOKKOS_INLINE_FUNCTION
-  ScalarValue compute_fqdt (const int& k,
-                     const ExecViewUnmanaged<Scalar[NUM_LEV]>& fq,
-                     const ExecViewUnmanaged<Scalar[NUM_LEV]>& qdp) const {
-    const int ilev = k / VECTOR_SIZE;
-    const int ivec = k % VECTOR_SIZE;
-    ScalarValue fqdt = m_dt * fq(ilev)[ivec];
-    const ScalarValue& qdp_s = qdp(ilev)[ivec];
-    if (qdp_s + fqdt < 0.0 && fqdt < 0.0) {
-      if (qdp_s < 0.0) {
-        fqdt = 0.0;
-      } else {
-        fqdt = -qdp_s;
-      }
+  static FqdtClip fqdt_clip_branch (const T& fqdt, const T& qdp) {
+    if (qdp + fqdt < 0.0 && fqdt < 0.0) {
+      return qdp < 0.0 ? FqdtClip::Zero : FqdtClip::NegQdp;
     }
-    return fqdt;
+    return FqdtClip::Inactive;
+  }
+
+  template<typename T>
+  KOKKOS_INLINE_FUNCTION
+  static T clip_fqdt (const T& fqdt, const T& qdp) {
+    switch (fqdt_clip_branch(fqdt,qdp)) {
+      case FqdtClip::Zero:   return T(0.0);
+      case FqdtClip::NegQdp: return -qdp;
+      default:               return fqdt;
+    }
   }
 
   KOKKOS_INLINE_FUNCTION
-  Scalar compute_fqdt_pack (const int& ilev,
-                            const ExecViewUnmanaged<Scalar[NUM_LEV]>& fq,
-                            const ExecViewUnmanaged<Scalar[NUM_LEV]>& qdp) const {
-    Scalar fqdt = m_dt * fq(ilev);
-    const Scalar& qdp_s = qdp(ilev);
+  ST compute_fqdt (const int& k,
+                   const ExecViewUnmanaged<PT[NUM_LEV]>& fq,
+                   const ExecViewUnmanaged<PT[NUM_LEV]>& qdp) const {
+    const int ilev = k / VECTOR_SIZE;
+    const int ivec = k % VECTOR_SIZE;
+    const ST fqdt = m_dt * fq(ilev)[ivec];
+    return clip_fqdt<ST>(fqdt,qdp(ilev)[ivec]);
+  }
+
+  KOKKOS_INLINE_FUNCTION
+  PT compute_fqdt_pack (const int& ilev,
+                        const ExecViewUnmanaged<PT[NUM_LEV]>& fq,
+                        const ExecViewUnmanaged<PT[NUM_LEV]>& qdp) const {
+    PT fqdt = m_dt * fq(ilev);
+    const PT& qdp_s = qdp(ilev);
     // NOTE: here is where masks for simd operations would be handy
     VECTOR_SIMD_LOOP
     for (int iv=0; iv<VECTOR_SIZE; ++iv) {
-      if (qdp_s[iv] + fqdt[iv] < 0.0 && fqdt[iv] < 0.0) {
-        if (qdp_s[iv] < 0.0) {
-          fqdt[iv] = 0.0;
-        } else {
-          fqdt[iv] = -qdp_s[iv];
-        }
-      }
+      fqdt[iv] = clip_fqdt<ST>(fqdt[iv],qdp_s[iv]);
     }
     return fqdt;
   }
@@ -439,7 +462,7 @@ public:
       const int jgp = idx % NP;
 
       auto dp = Homme::subview(m_state.m_dp3d,kv.ie,m_np1,igp,jgp);
-      ScalarValue& ps = m_state.m_ps_v(kv.ie,m_np1,igp,jgp);
+      ST& ps = m_state.m_ps_v(kv.ie,m_np1,igp,jgp);
 
       // The hydrostatic pressure in compute_pnh_and_exner in EOS is only used
       // for the theta_hydrostatic_mode case. So only compute it then
@@ -488,17 +511,31 @@ public:
         auto qdp = Homme::subview(m_tracers.qdp,kv.ie,m_np1_qdp,0,igp,jgp);
         auto dp_adj = Homme::subview(m_dp_adj,kv.ie,igp,jgp);
         if (m_adjustment) {
-          ScalarValue added_mass = 0;
-          Dispatch<ExecSpace>::parallel_reduce(
-            kv.team, Kokkos::ThreadVectorRange(kv.team, NUM_PHYSICAL_LEV),
-            [&](const int &k, ScalarValue &accumulator) {
-              const int ilev = k / VECTOR_SIZE;
-              const int ivec = k % VECTOR_SIZE;
-              accumulator += dp(ilev)[ivec]*(fq(ilev)[ivec]-q(ilev)[ivec]);
-            },added_mass);
-          Kokkos::single(Kokkos::PerThread(kv.team), [&]() {
-            ps += added_mass;
-          });
+          const auto added_mass_k = [&](const int &k, ST &accumulator) {
+            const int ilev = k / VECTOR_SIZE;
+            const int ivec = k % VECTOR_SIZE;
+            accumulator += dp(ilev)[ivec]*(fq(ilev)[ivec]-q(ilev)[ivec]);
+          };
+          if constexpr (std::is_same_v<ST,Real>) {
+            Real added_mass = 0;
+            Dispatch<ExecSpace>::parallel_reduce(
+              kv.team, Kokkos::ThreadVectorRange(kv.team, NUM_PHYSICAL_LEV),
+              added_mass_k,added_mass);
+            Kokkos::single(Kokkos::PerThread(kv.team), [&]() {
+              ps += added_mass;
+            });
+          } else {
+            // Kokkos has no reduction identity for Fad types: sum serially (same order).
+            // Note: a parallel alternative is a reduce wrapper that unpacks the Fad's value
+            // and derivatives into a fixed-size array and reduces that with Kokkos' support
+            // for array scalar types. Worth revisiting if this serial sum ever shows up in
+            // profiles, or if the same workaround is needed in more places.
+            Kokkos::single(Kokkos::PerThread(kv.team), [&]() {
+              ST added_mass = 0;
+              for (int k=0; k<NUM_PHYSICAL_LEV; ++k) added_mass_k(k,added_mass);
+              ps += added_mass;
+            });
+          }
           if (!m_adjust_ps) {
             Kokkos::parallel_for(Kokkos::ThreadVectorRange(kv.team,NUM_LEV),
                                 [&](const int ilev) {
@@ -506,15 +543,26 @@ public:
             });
           }
         } else {
-          ScalarValue ps_forcing = 0.0;
-          Dispatch<ExecSpace>::parallel_reduce(
-            kv.team, Kokkos::ThreadVectorRange(kv.team, NUM_PHYSICAL_LEV),
-            [&](const int &k, ScalarValue &accumulator) {
-              accumulator += compute_fqdt(k,fq,qdp)/m_dt;
-            },ps_forcing);
-          Kokkos::single(Kokkos::PerThread(kv.team), [&]() {
-            ps += ps_forcing*m_dt;
-          });
+          const auto ps_forcing_k = [&](const int &k, ST &accumulator) {
+            accumulator += compute_fqdt(k,fq,qdp)/m_dt;
+          };
+          if constexpr (std::is_same_v<ST,Real>) {
+            Real ps_forcing = 0.0;
+            Dispatch<ExecSpace>::parallel_reduce(
+              kv.team, Kokkos::ThreadVectorRange(kv.team, NUM_PHYSICAL_LEV),
+              ps_forcing_k,ps_forcing);
+            Kokkos::single(Kokkos::PerThread(kv.team), [&]() {
+              ps += ps_forcing*m_dt;
+            });
+          } else {
+            // Kokkos has no reduction identity for Fad types: sum serially (same order;
+            // see the note on the added_mass sum above for a parallel alternative).
+            Kokkos::single(Kokkos::PerThread(kv.team), [&]() {
+              ST ps_forcing = 0.0;
+              for (int k=0; k<NUM_PHYSICAL_LEV; ++k) ps_forcing_k(k,ps_forcing);
+              ps += ps_forcing*m_dt;
+            });
+          }
           if (!m_adjust_ps) {
             Kokkos::parallel_for(Kokkos::ThreadVectorRange(kv.team,NUM_LEV),
                                 [&](const int& ilev) {
@@ -545,7 +593,7 @@ public:
       auto dp_adj = Homme::subview(m_dp_adj, kv.ie,igp,jgp);
       Kokkos::parallel_for(Kokkos::ThreadVectorRange(kv.team,NUM_LEV),
                            [&](const int ilev) {
-        Scalar& qdp_ilev = qdp(ilev);
+        PT& qdp_ilev = qdp(ilev);
         if (m_adjustment) {
           qdp_ilev = dp(ilev)*fq(ilev);
         } else {
@@ -588,7 +636,7 @@ public:
       auto dp_adj = Homme::subview(m_dp_adj,kv.ie,igp,jgp);
       auto ft     = Homme::subview(m_forcing.m_ft,kv.ie,igp,jgp);
       auto fphi   = Homme::subview(m_forcing.m_fphi,kv.ie,igp,jgp);
-      const ScalarValue ps = m_state.m_ps_v(kv.ie,m_np1,igp,jgp);
+      const ST ps = m_state.m_ps_v(kv.ie,m_np1,igp,jgp);
 
       if (m_moist) {
         // Need to update dp, pnh and exner. Currently, pnh is storing pnh-pi
@@ -635,7 +683,7 @@ public:
       // Compute phi as fcn of new theta, store in fphi
       auto phi_i  = Homme::subview(m_state.m_phinh_i,kv.ie,m_np1,igp,jgp);
       fphi(LAST_INT_PACK)[LAST_INT_PACK_END] = phi_i(LAST_INT_PACK)[LAST_INT_PACK_END];
-      auto integrand_provider = [&](const int ilev)->Scalar {
+      auto integrand_provider = [&](const int ilev)->PT {
         return PhysicalConstants::Rgas*tn1(ilev)*exner(ilev)/pnh(ilev);
       };
       ColumnOps::column_scan_mid_to_int<false>(kv,integrand_provider,fphi);

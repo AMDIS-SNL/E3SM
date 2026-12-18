@@ -21,7 +21,9 @@
 #include "ReferenceElement.hpp"
 #include "SphereOperators.hpp"
 #include "mpi/MpiBuffersManager.hpp"
+#include "ElementsForcing.hpp"
 #include "prim_advance_adj.hpp"
+#include "prim_run_subcycle_adj.hpp"
 #include "prim_step_adj.hpp"
 #endif
 
@@ -29,6 +31,9 @@
 #include <ekat_pack_kokkos.hpp>
 
 #include <nanobind/ndarray.h>
+
+#include <memory>
+#include <vector>
 
 namespace pyhommexx {
 
@@ -42,6 +47,13 @@ constexpr const char* adj_state_key = "pyhommexx_adj_state";
 constexpr const char* adj_qdp_key = "pyhommexx_adj_qdp";
 constexpr const char* prim_step_ckpt_key = "pyhommexx_prim_step_ckpt";
 constexpr const char* adj_dx_fbm_key = "pyhommexx_adj_dx_fbm";
+constexpr const char* adj_Q_key = "pyhommexx_adj_Q";
+constexpr const char* call_ckpts_key = "pyhommexx_prim_run_subcycle_ckpts";
+constexpr const char* dJ_dforcing_key = "pyhommexx_dJ_dforcing";
+constexpr const char* dJ_dfq_key = "pyhommexx_dJ_dfq";
+
+// One checkpoint per prim_run_subcycle_c call of the chain, in memory (indexed by the call).
+using CallCheckpoints = std::vector<std::shared_ptr<PrimRunSubcycleCheckpoint>>;
 
 // prim_advance_adj builds the transposed Jacobians of the CAAR and DIRK stages with Fad types whose
 // derivatives are w.r.t. the state (DxFadTypeCaar/DxFadTypeDirk), so it needs their elements and functors
@@ -104,12 +116,24 @@ T& get_from_any_map (const char* key, const char* what)
 }
 #endif
 
+// The adjoint state. It includes ps_v, which the adjoint of a whole prim_run_subcycle_c
+// call needs (the remap outputs ps_v, and the moist forcing reads it).
 StateSnapshot& get_adj_state ()
 {
   auto& c = Context::singleton();
   EKAT_REQUIRE_MSG (c.any_map().find(adj_state_key)!=c.any_map().end(),
       "[pyhommexx] Error! Adjoint not enabled. Call enable_adjoint() first.\n");
   return std::any_cast<StateSnapshot&>(c.any_map().at(adj_state_key));
+}
+
+// The same adjoint state, without ps_v (shallow copy: it shares the other views). This is what
+// prim_advance_adj and prim_step_adj take: ps_v is neither read nor written by them, and
+// their snapshots of the seeds don't hold it.
+StateSnapshot get_adj_state_no_ps ()
+{
+  StateSnapshot s = get_adj_state();
+  s.ps_v = decltype(s.ps_v)();
+  return s;
 }
 
 template<bool ToPy>
@@ -123,6 +147,23 @@ void copy_adj_state_var (nb::ndarray<double>& arr, const nb::str& name)
   std::vector<int> scalar3di_shape = {nelem,  NP,NP,NUM_INTERFACE_LEV};
 
   const std::string n (name.c_str());
+  if (n=="ps") {
+    check_shape(arr,std::vector<int>{nelem,NP,NP});
+    EKAT_REQUIRE_MSG ((int)arr.dtype().bits==64,
+        "[pyhommexx] Error! The input array must have dtype float64.\n");
+    auto ps = s.ps_v;
+    ExecViewUnmanaged<double***> a (vp2dp(arr.data()),nelem,NP,NP);
+    using policy3_t = Kokkos::MDRangePolicy<ExecSpace,Kokkos::Rank<3>>;
+    Kokkos::parallel_for(policy3_t({0,0,0},{nelem,NP,NP}),KOKKOS_LAMBDA (int ie, int ip, int jp) {
+      if constexpr (ToPy) {
+        a(ie,ip,jp) = ps(ie,ip,jp);
+      } else {
+        ps(ie,ip,jp) = a(ie,ip,jp);
+      }
+    });
+    Kokkos::fence();
+    return;
+  }
   const bool is_vec = n=="uv";
   const bool is_int = n=="w" or n=="phi";
   if (n=="u" or n=="v" or n=="dp" or n=="vtheta_dp") {
@@ -133,7 +174,7 @@ void copy_adj_state_var (nb::ndarray<double>& arr, const nb::str& name)
     check_shape(arr,scalar3di_shape);
   } else {
     EKAT_ERROR_MSG("[pyhommexx] Unrecognized/unsupported adjoint state var '" + n + "'.\n"
-                   " - valid names: u, v, uv, vtheta_dp, dp, w, phi\n");
+                   " - valid names: u, v, uv, vtheta_dp, dp, w, phi, ps\n");
   }
   EKAT_REQUIRE_MSG ((int)arr.dtype().bits==64,
       "[pyhommexx] Error! The input array must have dtype float64.\n");
@@ -210,13 +251,26 @@ void enable_adjoint ()
   params.store_fwd_state = true;
   ensure_imex_tape(nelem);
   ensure_dx_fad_stacks();
-  c.any_map().try_emplace(adj_state_key,std::in_place_type<StateSnapshot>,nelem);
+  // With ps_v (see get_adj_state)
+  c.any_map().try_emplace(adj_state_key,std::in_place_type<StateSnapshot>,nelem,true);
 
-  // The tracers adjoint (needed by prim_step_adj) only exists for Eulerian transport.
-  // The qdp adjoint state, and the checkpoint prim_step_adj replays the fwd run from.
+  // The dJ/dF accumulator for fm and ft (fvtheta/fphi are not inputs of a prim_run_subcycle_c call)
+  auto& dJ_dforcing = std::any_cast<ElementsForcingST<Real>&>(
+      c.any_map().try_emplace(dJ_dforcing_key,std::in_place_type<ElementsForcingST<Real>>).first->second);
+  if (dJ_dforcing.m_fm.size()==0) {
+    dJ_dforcing.init(nelem);
+    dJ_dforcing.zero();
+  }
+
+  // The tracers adjoint (needed by prim_step_adj and prim_run_subcycle_adj) only exists for
+  // Eulerian transport: the qdp and Q adjoint states, the dJ/dfq accumulator, the checkpoint
+  // prim_step_adj replays the fwd run from, and the per-call checkpoints of prim_run_subcycle_adj.
   if (params.qsize>0 and params.transport_alg==0) {
     c.any_map().try_emplace(adj_qdp_key,std::in_place_type<PrimStepQdpView>,"pyhommexx adj qdp",nelem);
+    c.any_map().try_emplace(adj_Q_key,std::in_place_type<TracersQdpAdjView>,"pyhommexx adj Q",nelem);
+    c.any_map().try_emplace(dJ_dfq_key,std::in_place_type<TracersQdpAdjView>,"pyhommexx dJ/dfq",nelem);
     c.any_map().try_emplace(prim_step_ckpt_key,std::in_place_type<PrimStepCheckpoint>,nelem,params.qsize);
+    c.any_map().try_emplace(call_ckpts_key,std::in_place_type<CallCheckpoints>);
   }
 #else
   EKAT_ERROR_MSG("[pyhommexx::enable_adjoint] Error! Adjoint requires homme to be built with HOMMEXX_ENABLE_FAD_TYPES=ON.\n");
@@ -235,7 +289,8 @@ void prim_advance_exp (const double dt, const bool compute_diagnostics, const nb
 void prim_advance_adj (const double dt)
 {
 #ifdef HOMMEXX_ENABLE_FAD_TYPES
-  Homme::prim_advance_adj(dt,get_adj_state());
+  auto adj_state = get_adj_state_no_ps();
+  Homme::prim_advance_adj(dt,adj_state);
 #else
   (void)dt;
   EKAT_ERROR_MSG("[pyhommexx::prim_advance_adj] Error! Adjoint requires homme to be built with HOMMEXX_ENABLE_FAD_TYPES=ON.\n");
@@ -261,7 +316,8 @@ void prim_step_adj (const double dt)
 #ifdef HOMMEXX_ENABLE_FAD_TYPES
   auto& ckpt = get_from_any_map<PrimStepCheckpoint>(prim_step_ckpt_key,"The prim_step checkpoint");
   auto& qdp  = get_from_any_map<PrimStepQdpView>(adj_qdp_key,"The qdp adjoint state");
-  Homme::prim_step_adj(dt,ckpt,get_adj_state(),qdp);
+  auto adj_state = get_adj_state_no_ps();
+  Homme::prim_step_adj(dt,ckpt,adj_state,qdp);
 #else
   (void)dt;
   EKAT_ERROR_MSG("[pyhommexx::prim_step_adj] Error! prim_step_adj requires homme to be built with HOMMEXX_ENABLE_FAD_TYPES=ON.\n");
@@ -270,19 +326,21 @@ void prim_step_adj (const double dt)
 
 #ifdef HOMMEXX_ENABLE_FAD_TYPES
 namespace {
+// Copy between a qdp-shaped adjoint view (first qsize tracers) and a numpy array
 template<bool ToPy>
-void copy_adj_qdp (const nb::ndarray<double>& arr)
+void copy_adj_qdp (const nb::ndarray<double>& arr, const char* key = adj_qdp_key,
+                   const char* what = "The qdp adjoint state")
 {
-  auto& adj_qdp = get_from_any_map<PrimStepQdpView>(adj_qdp_key,"The qdp adjoint state");
+  auto& adj_qdp = get_from_any_map<TracersQdpAdjView>(key,what);
   const int nelem = adj_qdp.extent_int(0);
   const int qsize = Context::singleton().get<SimulationParams>().qsize;
 
   const std::vector<int> shape = {nelem,qsize,NP,NP,NUM_PHYSICAL_LEV};
   EKAT_REQUIRE_MSG (arr.ndim()==shape.size(),
-      "[pyhommexx] Error! Wrong rank for the adjoint qdp array (expected (nelem,qsize,np,np,nlev)).\n");
+      std::string("[pyhommexx] Error! Wrong rank for the array of ") + what + " (expected (nelem,qsize,np,np,nlev)).\n");
   for (size_t i=0; i<shape.size(); ++i) {
     EKAT_REQUIRE_MSG (static_cast<int>(arr.shape(i))==shape[i],
-        "[pyhommexx] Error! Wrong shape for the adjoint qdp array (expected (nelem,qsize,np,np,nlev)).\n");
+        std::string("[pyhommexx] Error! Wrong shape for the array of ") + what + " (expected (nelem,qsize,np,np,nlev)).\n");
   }
   EKAT_REQUIRE_MSG ((int)arr.dtype().bits==64,
       "[pyhommexx] Error! The input array must have dtype float64.\n");
@@ -341,5 +399,190 @@ void set_adj_state_var (nb::ndarray<double>& arr, const nb::str& name)
 {
   copy_adj_state_var<false>(arr,name);
 }
+
+// ------------------ Adjoint of a chain of prim_run_subcycle_c calls ------------------ //
+
+#ifdef HOMMEXX_ENABLE_FAD_TYPES
+namespace {
+CallCheckpoints& get_call_checkpoints ()
+{
+  return get_from_any_map<CallCheckpoints>(call_ckpts_key,"The prim_run_subcycle checkpoints");
+}
+
+const PrimRunSubcycleCheckpoint& get_call_checkpoint (const int icall, const char* caller)
+{
+  const auto& ckpts = get_call_checkpoints();
+  EKAT_REQUIRE_MSG (icall>=0 and icall<static_cast<int>(ckpts.size()) and ckpts[icall],
+      std::string("[pyhommexx::") + caller + "] Error! No checkpoint for this call.\n"
+      " - call: " + std::to_string(icall) + "\n"
+      " - call prim_run_subcycle_checkpoint_take(icall) right before the forward(dt) to differentiate.\n");
+  return *ckpts[icall];
+}
+} // anonymous namespace
+#endif
+
+#define PYHOMMEXX_REQUIRE_FAD(name) \
+  EKAT_ERROR_MSG("[pyhommexx::" name "] Error! Requires homme to be built with HOMMEXX_ENABLE_FAD_TYPES=ON.\n")
+
+void prim_run_subcycle_checkpoint_take (const int icall)
+{
+#ifdef HOMMEXX_ENABLE_FAD_TYPES
+  EKAT_REQUIRE_MSG (icall>=0,
+      "[pyhommexx::prim_run_subcycle_checkpoint_take] Error! The call index must be non-negative.\n");
+  auto& ckpts = get_call_checkpoints();
+  if (static_cast<int>(ckpts.size())<=icall) {
+    ckpts.resize(icall+1);
+  }
+  if (not ckpts[icall]) {
+    auto& c = Context::singleton();
+    const int nelem = c.get<ElementsState>().num_elems();
+    ckpts[icall] = std::make_shared<PrimRunSubcycleCheckpoint>(nelem,c.get<SimulationParams>().qsize);
+  }
+  ckpts[icall]->take();
+#else
+  (void)icall;
+  PYHOMMEXX_REQUIRE_FAD("prim_run_subcycle_checkpoint_take");
+#endif
+}
+
+void prim_run_subcycle_checkpoint_restore (const int icall)
+{
+#ifdef HOMMEXX_ENABLE_FAD_TYPES
+  get_call_checkpoint(icall,"prim_run_subcycle_checkpoint_restore").restore();
+#else
+  (void)icall;
+  PYHOMMEXX_REQUIRE_FAD("prim_run_subcycle_checkpoint_restore");
+#endif
+}
+
+int get_num_prim_run_subcycle_checkpoints ()
+{
+#ifdef HOMMEXX_ENABLE_FAD_TYPES
+  return static_cast<int>(get_call_checkpoints().size());
+#else
+  PYHOMMEXX_REQUIRE_FAD("get_num_prim_run_subcycle_checkpoints");
+  return 0;
+#endif
+}
+
+void clear_prim_run_subcycle_checkpoints ()
+{
+#ifdef HOMMEXX_ENABLE_FAD_TYPES
+  get_call_checkpoints().clear();
+#else
+  PYHOMMEXX_REQUIRE_FAD("clear_prim_run_subcycle_checkpoints");
+#endif
+}
+
+void prim_run_subcycle_adj (const double dt, const int icall)
+{
+#ifdef HOMMEXX_ENABLE_FAD_TYPES
+  const auto& ckpt = get_call_checkpoint(icall,"prim_run_subcycle_adj");
+  auto& adj_qdp = get_from_any_map<TracersQdpAdjView>(adj_qdp_key,"The qdp adjoint state");
+  auto& adj_Q   = get_from_any_map<TracersQdpAdjView>(adj_Q_key,"The Q adjoint state");
+  auto& dJ_dfq  = get_from_any_map<TracersQdpAdjView>(dJ_dfq_key,"The dJ/dfq accumulator");
+  auto& dJ_dforcing = get_from_any_map<ElementsForcingST<Real>>(dJ_dforcing_key,"The dJ/dF accumulator");
+  Homme::prim_run_subcycle_adj(dt,ckpt,get_adj_state(),adj_qdp,adj_Q,dJ_dforcing,dJ_dfq);
+#else
+  (void)dt; (void)icall;
+  PYHOMMEXX_REQUIRE_FAD("prim_run_subcycle_adj");
+#endif
+}
+
+void zero_adj_Q ()
+{
+#ifdef HOMMEXX_ENABLE_FAD_TYPES
+  Kokkos::deep_copy(get_from_any_map<TracersQdpAdjView>(adj_Q_key,"The Q adjoint state"),Real(0));
+#else
+  PYHOMMEXX_REQUIRE_FAD("zero_adj_Q");
+#endif
+}
+
+void get_adj_Q (nb::ndarray<double>& arr)
+{
+#ifdef HOMMEXX_ENABLE_FAD_TYPES
+  copy_adj_qdp<true>(arr,adj_Q_key,"The Q adjoint state");
+#else
+  (void)arr;
+  PYHOMMEXX_REQUIRE_FAD("get_adj_Q");
+#endif
+}
+
+void set_adj_Q (const nb::ndarray<double>& arr)
+{
+#ifdef HOMMEXX_ENABLE_FAD_TYPES
+  copy_adj_qdp<false>(arr,adj_Q_key,"The Q adjoint state");
+#else
+  (void)arr;
+  PYHOMMEXX_REQUIRE_FAD("set_adj_Q");
+#endif
+}
+
+void zero_forcing_adj ()
+{
+#ifdef HOMMEXX_ENABLE_FAD_TYPES
+  auto& c = Context::singleton();
+  get_from_any_map<ElementsForcingST<Real>>(dJ_dforcing_key,"The dJ/dF accumulator").zero();
+  if (c.any_map().find(dJ_dfq_key)!=c.any_map().end()) {
+    Kokkos::deep_copy(get_from_any_map<TracersQdpAdjView>(dJ_dfq_key,"The dJ/dfq accumulator"),Real(0));
+  }
+#else
+  PYHOMMEXX_REQUIRE_FAD("zero_forcing_adj");
+#endif
+}
+
+void get_forcing_adj (nb::ndarray<double>& arr, const nb::str& name)
+{
+#ifdef HOMMEXX_ENABLE_FAD_TYPES
+  const std::string n (name.c_str());
+  if (n=="fq") {
+    copy_adj_qdp<true>(arr,dJ_dfq_key,"The dJ/dfq accumulator");
+    return;
+  }
+
+  const auto& f = get_from_any_map<ElementsForcingST<Real>>(dJ_dforcing_key,"The dJ/dF accumulator");
+  const int nelem = f.num_elems();
+  EKAT_REQUIRE_MSG (n=="fm" or n=="fm_x" or n=="fm_y" or n=="fm_z" or n=="ft",
+      "[pyhommexx::get_forcing_adj] Error! Unrecognized/unsupported forcing name '" + n + "'.\n"
+      " - valid names: fm, fm_x, fm_y, fm_z, ft, fq\n");
+  const bool is_vec = n=="fm";
+  std::vector<int> shape = {nelem,NP,NP,NUM_PHYSICAL_LEV};
+  if (is_vec) {
+    shape.insert(shape.begin()+1,3);
+  }
+  EKAT_REQUIRE_MSG (arr.ndim()==shape.size(),
+      "[pyhommexx::get_forcing_adj] Error! Wrong rank for the array (same shapes as get_forcing).\n");
+  for (size_t i=0; i<shape.size(); ++i) {
+    EKAT_REQUIRE_MSG (static_cast<int>(arr.shape(i))==shape[i],
+        "[pyhommexx::get_forcing_adj] Error! Wrong shape for the array (same shapes as get_forcing).\n");
+  }
+  EKAT_REQUIRE_MSG ((int)arr.dtype().bits==64,
+      "[pyhommexx::get_forcing_adj] Error! The array must have dtype float64.\n");
+
+  // -1: all 3 components of fm; 0,1,2: one component of fm; 3: ft
+  const int which = is_vec ? -1 : n=="fm_x" ? 0 : n=="fm_y" ? 1 : n=="fm_z" ? 2 : 3;
+  auto fm = ekat::scalarize(f.m_fm);
+  auto ft = ekat::scalarize(f.m_ft);
+  ExecViewUnmanaged<double*****> vec (vp2dp(arr.data()),nelem,3,NP,NP,NUM_PHYSICAL_LEV);
+  ExecViewUnmanaged<double****>  scl (vp2dp(arr.data()),nelem,  NP,NP,NUM_PHYSICAL_LEV);
+  using policy_t = Kokkos::MDRangePolicy<ExecSpace,Kokkos::Rank<4>>;
+  Kokkos::parallel_for(policy_t({0,0,0,0},{nelem,NP,NP,NUM_PHYSICAL_LEV}),
+                       KOKKOS_LAMBDA (int ie, int ip, int jp, int k) {
+    if (which==-1) {
+      for (int d=0; d<3; ++d) vec(ie,d,ip,jp,k) = fm(ie,d,ip,jp,k);
+    } else if (which<3) {
+      scl(ie,ip,jp,k) = fm(ie,which,ip,jp,k);
+    } else {
+      scl(ie,ip,jp,k) = ft(ie,ip,jp,k);
+    }
+  });
+  Kokkos::fence();
+#else
+  (void)arr; (void)name;
+  PYHOMMEXX_REQUIRE_FAD("get_forcing_adj");
+#endif
+}
+
+#undef PYHOMMEXX_REQUIRE_FAD
 
 } // namespace pyhommexx

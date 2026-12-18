@@ -135,6 +135,25 @@ nb::tuple get_prim_step_qdp_slots ()
   return nb::make_tuple(tl.n0_qdp,tl.np1_qdp);
 }
 
+nb::tuple get_prim_run_subcycle_qdp_slots ()
+{
+  const auto& c = Context::singleton();
+  const auto& params = c.get<SimulationParams>();
+
+  // Replicate the tracers level updates of prim_run_subcycle_c (Eulerian branch): the
+  // forcing and the first prim_step read the slot set by the first update, and the
+  // remap writes the result to the np1_qdp of the last one, done after the call's
+  // dt_remap_factor dynamics steps but before the final dynamics levels update. That
+  // slot is the one the next call reads, if nstep is a multiple of dt_tracer_factor.
+  const int K = params.dt_tracer_factor;
+  TimeLevel tl_in = c.get<TimeLevel>();
+  tl_in.update_tracers_levels(K);
+  TimeLevel tl_out = c.get<TimeLevel>();
+  tl_out.nstep += std::max(params.dt_remap_factor,K) - 1;
+  tl_out.update_tracers_levels(K);
+  return nb::make_tuple(tl_in.n0_qdp,tl_out.np1_qdp);
+}
+
 void get_qdp (nb::ndarray<double>& arr, const nb::str& dtype, const int slot)
 {
   dispatch_dtype(dtype,"get_qdp",[&](auto tag) {

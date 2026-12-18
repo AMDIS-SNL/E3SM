@@ -24,7 +24,10 @@ NB_MODULE (pyhommexx,m) {
       "Overrides some of the parameters read from the namelist. Valid keys:\n"
       " - alloc_sphere_coords (bool)\n"
       " - nu_p (float): to be set after read_params and before model_init. Meant for tests that need a value\n"
-      "   the init checks reject (nu_p=0 for the adjoint of prim_step, which does not support nu_p>0 yet).");
+      "   the init checks reject (nu_p=0 for the adjoint of prim_step, which does not support nu_p>0 yet).\n"
+      " - ftype (int: -1, 0 or 2): the forcing type. With 0 or 2, forward() applies the forcing arrays\n"
+      "   (fm, ft, fq) once per call (apply_cam_forcing). pyhommexx otherwise runs with -1 (no forcing),\n"
+      "   whatever the test case. Can be set at any time.");
 
   // Model geometry utilities
   m.def("get_nelemd",&get_nelemd);
@@ -41,11 +44,23 @@ NB_MODULE (pyhommexx,m) {
         nb::arg("name"),
         nb::arg("dtype") = "real",
         nb::arg("tl") = 1);
-  m.def("get_state_var_dp_sens",&get_state_var_dp_sens);
+  m.def("get_state_var_dp_sens",&get_state_var_dp_sens,
+      "Copies the derivs of a dpfad state variable into arr, of the shape of get_state_var plus a trailing\n"
+      "dimension of size DP_SFAD_SIZE ('dp_sfad_size' in get_params), at the given time slice (-1: nm1,\n"
+      "0: n0, 1: np1, the default). qv is the first tracer's Q (no time slices).",
+        nb::arg("arr"), nb::arg("name"), nb::arg("tl") = 1);
+  m.def("set_state_var_dp_sens",&set_state_var_dp_sens,
+      "Sets the derivs of a dpfad state variable from arr (shapes as in get_state_var_dp_sens; for 'ps',\n"
+      "(nelem,np,np,DP_SFAD_SIZE)), at the given time slice (default: n0). Values are not modified.\n"
+      "Names: u, v, vtheta_dp, dp, w, phi, qv, ps.",
+        nb::arg("arr"), nb::arg("name"), nb::arg("tl") = 0);
   m.def("get_prim_step_qdp_slots",&get_prim_step_qdp_slots,
       "Returns (in,out): the qdp slots prim_step will read the tracers from, and write them to.\n"
       "Only valid BEFORE calling prim_step (afterward, the TimeLevel has been updated, and these\n"
       "are the current n0_qdp/np1_qdp).");
+  m.def("get_prim_run_subcycle_qdp_slots",&get_prim_run_subcycle_qdp_slots,
+      "Returns (in,out): the qdp slots the next forward(dt) (prim_run_subcycle_c) reads the tracers from, and\n"
+      "writes them to. Only valid BEFORE that call. The out slot is the in slot of the following call.");
   m.def("get_qdp",&get_qdp,
       "Copies qdp, at the given slot (0 or 1), of the given scalar type into arr, of shape (nelem,qsize,np,np,nlev).",
         nb::arg("arr"), nb::arg("dtype") = "real", nb::arg("slot"));
@@ -89,14 +104,18 @@ NB_MODULE (pyhommexx,m) {
 
   // Forcing handling
   m.def("get_forcing",&get_forcing,
-      "Retrieves a forcing array from ElementsForcingST<ST>.\n"
-      "Recognized names: fm (vector), fm_x/fm_y/fm_z (scalar components), fvtheta, fphi.\n"
-      "fphi is at interfaces; the rest are at midpoints.",
+      "Retrieves a forcing array from ElementsForcingST<ST> (or TracersST<ST>, for fq).\n"
+      "Recognized names: fm (vector), fm_x/fm_y/fm_z (scalar components), fvtheta, fphi,\n"
+      "ft (temperature), fq (tracers, shape (nelem,qsize,np,np,nlev)).\n"
+      "fphi is at interfaces; the rest are at midpoints.\n"
+      "Note: in apply_cam_forcing (standalone build), tracers_forcing computes fvtheta and\n"
+      "fphi from ft and fq, overwriting whatever was set from Python.",
         nb::arg("arr"),
         nb::arg("name"),
         nb::arg("dtype") = "real");
   m.def("set_forcing",&set_forcing,
-      "Writes a forcing array into ElementsForcingST<ST>.\n"
+      "Writes a forcing array into ElementsForcingST<ST> (or TracersST<ST>, for fq).\n"
+      "Same names and shapes as get_forcing.\n"
       "Values persist across forward()/apply_dynamics_forcing() calls until overwritten.",
         nb::arg("arr"),
         nb::arg("name"),
@@ -106,6 +125,14 @@ NB_MODULE (pyhommexx,m) {
         nb::arg("value"),
         nb::arg("name"),
         nb::arg("dtype") = "real");
+  m.def("get_forcing_dp_sens",&get_forcing_dp_sens,
+      "Copies the derivs of a dpfad forcing array (fm, fm_x/y/z, ft, fq) into arr, of the shape of\n"
+      "get_forcing plus a trailing dimension of size DP_SFAD_SIZE.",
+        nb::arg("arr"), nb::arg("name"));
+  m.def("set_forcing_dp_sens",&set_forcing_dp_sens,
+      "Sets the derivs of a dpfad forcing array (fm, fm_x/y/z, ft, fq) from arr (shapes as in\n"
+      "get_forcing_dp_sens). Values are not modified: call set_forcing first (it resets the derivs).",
+        nb::arg("arr"), nb::arg("name"));
   m.def("apply_dynamics_forcing",&apply_dynamics_forcing,
       "Apply the (non-tracer) forcing arrays to the state at tl.n0 in-place:\n"
       "  u,v,w      += dt * fm\n"
@@ -122,7 +149,11 @@ NB_MODULE (pyhommexx,m) {
       "Runs a named functor with the given parameters and scalar type.\n"
       "The dtype arg specifies which instantiation of the functor to use",
         nb::arg("name"), nb::arg("params"), nb::arg("dtype") = "real");
-  m.def("forward",&forward);
+  m.def("forward",&forward,
+      "Runs one prim_run_subcycle_c call (dt is the dynamics time step). For dtype='dpfad', its Eulerian\n"
+      "branch on the dpfad objects (forcing with ftype 0/2, rsplit prim_steps, remap), without diagnostics.\n"
+      "The time levels are shared by all scalar types.",
+        nb::arg("dt"), nb::arg("dtype") = "real");
   m.def("prim_step",&prim_step,
       "Runs prim_step(dt) on the objects with the given scalar type: dt_tracer_factor dynamics steps\n"
       "followed by one tracers step. Time levels are updated as in the drivers (no dynamics levels rotation\n"
@@ -154,7 +185,7 @@ NB_MODULE (pyhommexx,m) {
   m.def("zero_adj_state",&zero_adj_state);
   m.def("get_adj_state_var",&get_adj_state_var,
       "Copies a field of the adjoint state into arr (same names/shapes as get_state_var).\n"
-      "Valid names: u, v, uv, vtheta_dp, dp, w, phi",
+      "Valid names: u, v, uv, vtheta_dp, dp, w, phi, ps (ps is used only by prim_run_subcycle_adj)",
         nb::arg("arr"), nb::arg("name"));
   m.def("prim_step_checkpoint_take",&prim_step_checkpoint_take,
       "Captures (Real-typed) dynamics state, qdp and time levels, as the start of the prim_step to be differentiated.\n"
@@ -171,6 +202,37 @@ NB_MODULE (pyhommexx,m) {
   m.def("set_adj_qdp",&set_adj_qdp,
       "Sets the adjoint qdp from arr, of shape (nelem,qsize,np,np,nlev).",
         nb::arg("arr"));
+  m.def("prim_run_subcycle_checkpoint_take",&prim_run_subcycle_checkpoint_take,
+      "Captures the (Real-typed) state, ps, qdp, Q and time levels as the entry of the icall-th call of the chain.\n"
+      "Call it right BEFORE the forward(dt) that prim_run_subcycle_adj(dt,icall) will differentiate.\n"
+      "Checkpoints are kept in memory, one per call index, until clear_prim_run_subcycle_checkpoints().",
+        nb::arg("icall"));
+  m.def("prim_run_subcycle_checkpoint_restore",&prim_run_subcycle_checkpoint_restore,
+      "Overwrites the live (Real-typed) state, ps, qdp, Q and time levels with the icall-th checkpoint.",
+        nb::arg("icall"));
+  m.def("get_num_prim_run_subcycle_checkpoints",&get_num_prim_run_subcycle_checkpoints);
+  m.def("clear_prim_run_subcycle_checkpoints",&clear_prim_run_subcycle_checkpoints);
+  m.def("prim_run_subcycle_adj",&prim_run_subcycle_adj,
+      "Applies the adjoint of the icall-th forward(dt) (one prim_run_subcycle_c call) in place: the adjoint state\n"
+      "(incl. 'ps'), adjoint qdp and adjoint Q go from dJ/d(after the call) to dJ/d(before the call), and\n"
+      "dJ/dfm, dJ/dft, dJ/dfq of the call are accumulated (+=) into the dJ/dF accumulator (see get_forcing_adj).\n"
+      "The forcing arrays (fm, ft, fq) must hold what the call used. The live Real state and time levels are\n"
+      "left at the beginning of the call. Requires nu_p=0, ttype10, limiter_option=9, transport_alg=0, rsplit>0,\n"
+      "hypervis_scaling=0, nu_top<=0, a single rank, and ftype -1, 0 or 2.",
+        nb::arg("dt"), nb::arg("icall"));
+  m.def("zero_adj_Q",&zero_adj_Q);
+  m.def("get_adj_Q",&get_adj_Q,
+      "Copies the adjoint Q (dJ/dQ) into arr, of shape (nelem,qsize,np,np,nlev).",
+        nb::arg("arr"));
+  m.def("set_adj_Q",&set_adj_Q,
+      "Sets the adjoint Q (dJ/dQ) from arr, of shape (nelem,qsize,np,np,nlev).",
+        nb::arg("arr"));
+  m.def("zero_forcing_adj",&zero_forcing_adj,
+      "Zeroes the dJ/dF accumulator (dJ/dfm, dJ/dft, dJ/dfq).");
+  m.def("get_forcing_adj",&get_forcing_adj,
+      "Copies a field of the dJ/dF accumulator into arr. Names (and shapes) as in get_forcing:\n"
+      "fm, fm_x, fm_y, fm_z, ft, fq.",
+        nb::arg("arr"), nb::arg("name"));
   m.def("set_adj_state_var",&set_adj_state_var,
       "Sets a field of the adjoint state from arr (same names/shapes as set_state_var).",
         nb::arg("arr"), nb::arg("name"));

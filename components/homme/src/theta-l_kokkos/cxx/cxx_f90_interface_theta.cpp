@@ -124,6 +124,14 @@ void create_functors_impl ()
   auto& diag    = c.create_if_not_there<Diagnostics> (elems.num_elems(),tracers.num_tracers(),
                                                       params.theta_hydrostatic_mode);
   auto& vrm     = c.create_if_not_there<VerticalRemapManager>(elems.num_elems());
+  // The ST-typed remap, for prim_run_subcycle_eulerian<ST> (e.g., a forward run with DpFadType
+  // from pyhommexx). The ScalarValue one is the VerticalRemapManager above.
+  if constexpr (not std::is_same_v<ST,ScalarValue>) {
+    auto& vrm_st = c.create_if_not_there<VerticalRemapManagerST<ST>>(elems.num_elems());
+    if (vrm_st.setup_needed()) {
+      vrm_st.setup();
+    }
+  }
 
   auto& fbm     = c.create_if_not_there<FunctorsBuffersManager>();
 
@@ -202,6 +210,9 @@ void request_buffers_impl (FunctorsBuffersManager& fbm)
   fbm.request_size(diag.requested_buffer_size());
   fbm.request_size(ff.requested_buffer_size());
   fbm.request_size(vrm.requested_buffer_size());
+  if constexpr (not std::is_same_v<ST,ScalarValue>) {
+    fbm.request_size(c.get<VerticalRemapManagerST<ST>>().requested_buffer_size());
+  }
   fbm.request_size(limiter.requested_buffer_size());
   if (need_dirk) {
     const auto& dirk = Context::singleton().get<DirkFunctorST<ST>>();
@@ -236,6 +247,9 @@ void init_buffers_impl (FunctorsBuffersManager& fbm)
   hvf.init_buffers(fbm);
   ff.init_buffers(fbm);
   limiter.init_buffers(fbm);
+  if constexpr (not std::is_same_v<ST,ScalarValue>) {
+    c.get<VerticalRemapManagerST<ST>>().init_buffers(fbm);
+  }
   if (need_dirk) {
     auto& dirk = Context::singleton().get<DirkFunctorST<ST>>();
     dirk.init_buffers(fbm);
@@ -897,6 +911,20 @@ void init_reference_states_c (CF90Ptr& elem_theta_ref_ptr,
   ref_states.nu_scale_top_ilev_pack_lim =
       (ref_states.nu_scale_top_ilev_pack_lim + VECTOR_SIZE - 1) / VECTOR_SIZE;
   Kokkos::deep_copy(ref_states.nu_scale_top, h_nu_scale_top);
+
+  // The reference states (used by the hyperviscosity) are Real-typed, and the same for all scalar
+  // types: share them with the states of the other enabled types, so that, e.g., a DpFadType run
+  // has the same hyperviscosity as the ScalarValue one. This runs before the functors are created
+  // (they copy the state).
+  auto& c = Context::singleton();
+  if (Session::is_st_enabled<Real>() and not std::is_same_v<Real,ScalarValue>) {
+    c.get<ElementsStateST<Real>>().m_ref_states = ref_states;
+  }
+#ifdef HOMMEXX_ENABLE_FAD_TYPES
+  if (Session::is_st_enabled<DpFadType>() and not std::is_same_v<DpFadType,ScalarValue>) {
+    c.get<ElementsStateST<DpFadType>>().m_ref_states = ref_states;
+  }
+#endif
 }
 
 void init_diagnostics_c (F90Ptr& elem_state_q_ptr, F90Ptr& elem_accum_qvar_ptr,  F90Ptr& elem_accum_qmass_ptr,

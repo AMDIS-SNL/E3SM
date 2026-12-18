@@ -170,7 +170,10 @@ EVU<ST*> col_scratch (BufST* scratch_mem, const int nlev) {
   return EVU<ST*>(reinterpret_cast<ST*>(scratch_mem), nlev);
 }
 
-template<typename ST>
+// Scalar (non-pack) views only. Without the IsPack constraint, a non-const pack
+// view (SelnV) would match this template exactly (ST=Pack) and win over the
+// CSelnV overload below, comparing the number of packs against nlev scalars.
+template<typename ST, typename std::enable_if<!ekat::IsPack<ST>::value,int>::type = 0>
 KOKKOS_INLINE_FUNCTION
 void assert_eln (const EVU<ST***>& a, const int nlev) {
   assert(a.extent_int(0) >= NP);

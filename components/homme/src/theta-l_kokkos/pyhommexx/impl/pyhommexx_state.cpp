@@ -388,7 +388,7 @@ void set_state_var_value (const double value, const nb::str& name, const nb::str
   }
 }
 
-void get_state_var_dp_sens (nb::ndarray<double>& arr, const nb::str& name)
+void get_state_var_dp_sens (nb::ndarray<double>& arr, const nb::str& name, const int which_tl)
 {
 #ifdef HOMMEXX_ENABLE_FAD_TYPES
   const auto& c = Context::singleton();
@@ -400,8 +400,10 @@ void get_state_var_dp_sens (nb::ndarray<double>& arr, const nb::str& name)
   const auto& tl = c.get<TimeLevel> ();
 
   const int nelem = state.num_elems();
-  const int np1 = tl.np1;
-  const int qnp1 = tl.np1_qdp;
+  EKAT_REQUIRE_MSG (which_tl>=-1 and which_tl<=1,
+      "[pyhommexx::get_state_var_dp_sens] Invalid time slice (valid values: -1, 0, 1).\n");
+  // Named np1 for historical reasons: it is the requested time level (np1 by default)
+  const int np1 = which_tl==0 ? tl.n0 : (which_tl==-1 ? tl.nm1 : tl.np1);
 
   std::vector<int> vector3dm_shape = {nelem,2,NP,NP,NUM_PHYSICAL_LEV,HOMMEXX_DP_SFAD_SIZE};
   std::vector<int> scalar3dm_shape = {nelem,  NP,NP,NUM_PHYSICAL_LEV,HOMMEXX_DP_SFAD_SIZE};
@@ -475,7 +477,8 @@ void get_state_var_dp_sens (nb::ndarray<double>& arr, const nb::str& name)
       case flag_phi:
         scl_int_v(ie,ip,jp,k,ider) = phi(ie,np1,ip,jp,lev)[vec].fastAccessDx(ider); break;
       case flag_qv:
-        scl_mid_v(ie,ip,jp,k,ider) = qv(ie,qnp1,ip,jp,lev)[vec].fastAccessDx(ider); break;
+        // qv is the FIRST tracer (Q has no time levels)
+        scl_mid_v(ie,ip,jp,k,ider) = qv(ie,0,ip,jp,lev)[vec].fastAccessDx(ider); break;
       default:
         Kokkos::abort("Unsupported value for 'which' in get_state_var.\n");
     }
@@ -501,7 +504,6 @@ void perturb_state_var_impl (const nb::str& name,
 
   const int nelem = state.num_elems();
   const int n0 = tl.n0;
-  const int qn0 = tl.n0_qdp;
 
   constexpr int flag_u   = 0;
   constexpr int flag_v   = 1;
@@ -567,7 +569,8 @@ void perturb_state_var_impl (const nb::str& name,
       case flag_phi:
         phi(ie,n0,ip,jp,lev)[vec]  *= (1+p*scl_int(ie,ip,jp,k)); break;
       case flag_qv:
-        qv(ie,n0,ip,jp,lev)[vec]   *= (1+p*scl_mid(ie,ip,jp,k)); break;
+        // qv is the FIRST tracer (Q has no time levels)
+        qv(ie,0,ip,jp,lev)[vec]    *= (1+p*scl_mid(ie,ip,jp,k)); break;
       default:
         Kokkos::abort("Unsupported value for 'which' in get_state_var.\n");
     }
@@ -595,6 +598,74 @@ void perturb_state_var (const nb::str& name,
                     " - input dtype: " + dtype_str + "\n"
                     " - valid dtype(s): real, dpfad\n");
   }
+}
+
+void set_state_var_dp_sens (const nb::ndarray<double>& arr, const nb::str& name, const int which_tl)
+{
+#ifdef HOMMEXX_ENABLE_FAD_TYPES
+  const auto& c = Context::singleton();
+  EKAT_REQUIRE_MSG (c.has<ElementsStateST<DpFadType>>() and c.has<TracersST<DpFadType>>(),
+      "[pyhommexx::set_state_var_dp_sens] Error! No DpFadType state/tracers (enable_scalar_type('dpfad')).\n");
+  const auto& state = c.get<ElementsStateST<DpFadType>> ();
+  const auto& tracers = c.get<TracersST<DpFadType>> ();
+  const auto& tl = c.get<TimeLevel> ();
+  const int nelem = state.num_elems();
+
+  EKAT_REQUIRE_MSG (which_tl>=-1 and which_tl<=1,
+      "[pyhommexx::set_state_var_dp_sens] Invalid time slice (valid values: -1, 0, 1).\n");
+  const int t = which_tl==0 ? tl.n0 : (which_tl==-1 ? tl.nm1 : tl.np1);
+
+  const std::string n (name.c_str());
+  enum { U, V, VTH, DP, W, PHI, QV, PS };
+  const int which = n=="u" ? U : n=="v" ? V : n=="vtheta_dp" ? VTH : n=="dp" ? DP :
+                    n=="w" ? W : n=="phi" ? PHI : n=="qv" ? QV : n=="ps" ? PS : -1;
+  EKAT_REQUIRE_MSG (which>=0,
+      "[pyhommexx::set_state_var_dp_sens] Unrecognized/unsupported state var '" + n + "'.\n"
+      " - valid names: u, v, vtheta_dp, dp, w, phi, qv, ps\n");
+  const bool is_int = which==W or which==PHI;
+  const int nlev = which==PS ? 1 : (is_int ? NUM_INTERFACE_LEV : NUM_PHYSICAL_LEV);
+  std::vector<int> shape = {nelem,NP,NP};
+  if (which!=PS) shape.push_back(nlev);
+  shape.push_back(HOMMEXX_DP_SFAD_SIZE);
+  EKAT_REQUIRE_MSG (arr.ndim()==shape.size(),
+      "[pyhommexx::set_state_var_dp_sens] Error! Wrong rank for the input array.\n");
+  for (size_t i=0; i<shape.size(); ++i) {
+    EKAT_REQUIRE_MSG (static_cast<int>(arr.shape(i))==shape[i],
+        "[pyhommexx::set_state_var_dp_sens] Error! Wrong shape for the input array.\n");
+  }
+  EKAT_REQUIRE_MSG ((int)arr.dtype().bits==64,
+      "[pyhommexx::set_state_var_dp_sens] Error! The input array must have dtype float64.\n");
+
+  auto uv  = state.m_v;
+  auto vth = state.m_vtheta_dp;
+  auto dp  = state.m_dp3d;
+  auto w   = state.m_w_i;
+  auto phi = state.m_phinh_i;
+  auto ps  = state.m_ps_v;
+  auto qv  = tracers.Q;
+  ExecViewUnmanaged<const double*****> a (vp2cdp(arr.data()),nelem,NP,NP,nlev,HOMMEXX_DP_SFAD_SIZE);
+  using policy_t = Kokkos::MDRangePolicy<ExecSpace,Kokkos::Rank<5>>;
+  policy_t p ({0,0,0,0,0},{nelem,NP,NP,nlev,HOMMEXX_DP_SFAD_SIZE});
+  Kokkos::parallel_for(p,KOKKOS_LAMBDA (int ie, int ip, int jp, int k, int ider) {
+    const int lev = k / VECTOR_SIZE;
+    const int vec = k % VECTOR_SIZE;
+    const double d = a(ie,ip,jp,k,ider);
+    switch (which) {
+      case U:   uv (ie,t,0,ip,jp,lev)[vec].fastAccessDx(ider) = d; break;
+      case V:   uv (ie,t,1,ip,jp,lev)[vec].fastAccessDx(ider) = d; break;
+      case VTH: vth(ie,t,ip,jp,lev)[vec].fastAccessDx(ider)   = d; break;
+      case DP:  dp (ie,t,ip,jp,lev)[vec].fastAccessDx(ider)   = d; break;
+      case W:   w  (ie,t,ip,jp,lev)[vec].fastAccessDx(ider)   = d; break;
+      case PHI: phi(ie,t,ip,jp,lev)[vec].fastAccessDx(ider)   = d; break;
+      case QV:  qv (ie,0,ip,jp,lev)[vec].fastAccessDx(ider)   = d; break;
+      default:  ps (ie,t,ip,jp).fastAccessDx(ider)            = d; break;
+    }
+  });
+  Kokkos::fence();
+#else
+  (void)arr; (void)name; (void)which_tl;
+  EKAT_ERROR_MSG("[pyhommexx::set_state_var_dp_sens] Requires HOMMEXX_ENABLE_FAD_TYPES=ON.\n");
+#endif
 }
 
 void copy_state (const nb::str& from_dtype, const nb::str& to_dtype)

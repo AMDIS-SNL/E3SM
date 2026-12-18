@@ -15,7 +15,8 @@
 
 namespace Homme {
 
-static void apply_cam_forcing_tracers(const Real dt, ForcingFunctor& ff,
+template<typename ST>
+static void apply_cam_forcing_tracers(const Real dt, ForcingFunctorST<ST>& ff,
                                       const TimeLevel& tl,
                                       const SimulationParams& p) {
   GPTLstart("ApplyCAMForcing_tracers");
@@ -38,19 +39,25 @@ static void apply_cam_forcing_tracers(const Real dt, ForcingFunctor& ff,
   GPTLstop("ApplyCAMForcing_tracers"); 
 }
 
-static void apply_cam_forcing_dynamics(const Real dt, ForcingFunctor& ff,
+template<typename ST>
+static void apply_cam_forcing_dynamics(const Real dt, ForcingFunctorST<ST>& ff,
                                        const TimeLevel& tl) {
   GPTLstart("ApplyCAMForcing_dynamics");
   ff.states_forcing(dt, tl.n0);
   GPTLstop("ApplyCAMForcing_dynamics");
 }
 
+template<typename ST>
 void apply_cam_forcing(const Real dt) {
   const auto& p  = Context::singleton().get<SimulationParams>();
   const auto& tl = Context::singleton().get<TimeLevel>();
-  auto& ff = Context::singleton().get<ForcingFunctor>();
+  auto& ff = Context::singleton().get<ForcingFunctorST<ST>>();
   apply_cam_forcing_tracers(dt, ff, tl, p);
   apply_cam_forcing_dynamics(dt, ff, tl);
+}
+
+void apply_cam_forcing(const Real dt) {
+  apply_cam_forcing<ScalarValue>(dt);
 }
 
 void apply_cam_forcing_tracers(const Real dt) {
@@ -65,5 +72,10 @@ void apply_cam_forcing_dynamics(const Real dt) {
   auto& ff = Context::singleton().get<ForcingFunctor>();
   apply_cam_forcing_dynamics(dt, ff, tl);
 }
+
+template void apply_cam_forcing<Real> (const Real);
+#ifdef HOMMEXX_ENABLE_FAD_TYPES
+template void apply_cam_forcing<DpFadType> (const Real);
+#endif
 
 } // namespace Homme
