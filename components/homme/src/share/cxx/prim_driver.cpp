@@ -6,6 +6,7 @@
 
 
 #include "Context.hpp"
+#include "prim_driver.hpp"
 #include "prim_step.hpp"
 #include "Diagnostics.hpp"
 #include "Elements.hpp"
@@ -17,6 +18,9 @@
 #include "CamForcing.hpp"
 #include "profiling.hpp"
 #include "update_q.hpp"
+#include "VerticalRemapManager.hpp"
+
+#include <type_traits>
 
 namespace Homme
 {
@@ -69,17 +73,13 @@ void prim_run_subcycle_c (const Real& dt, int& nstep, int& nm1, int& n0, int& np
   const bool independent_time_steps = (params.transport_alg > 0 &&
                                        params.dt_remap_factor < params.dt_tracer_factor);
 
-  // Get time info and compute dt for tracers and remap
+  // Get time info and compute nstep at the end of this routine
   TimeLevel& tl = context.get<TimeLevel>();
-  const Real dt_q = dt*params.dt_tracer_factor;
-  Real dt_remap;
-  int nstep_end; // nstep at end of this routine
+  int nstep_end;
   if (params.dt_remap_factor == 0) {
     // dt_remap_factor = 0 means use eulerian code, not vert. lagrange
-    dt_remap = dt_q;
     nstep_end = tl.nstep + params.dt_tracer_factor;
   } else {
-    dt_remap = dt*params.dt_remap_factor;
     nstep_end = tl.nstep + (std::max(params.dt_remap_factor, params.dt_tracer_factor));
   }
 
@@ -97,65 +97,7 @@ void prim_run_subcycle_c (const Real& dt, int& nstep, int& nm1, int& n0, int& np
   }
 
   if ( ! independent_time_steps) {
-    tl.update_tracers_levels(params.dt_tracer_factor);
-
-    // Apply forcing.
-#if defined(CAM) || defined(SCREAM)
-    // CAM and SCREAM support only ftype 0 and 2.
-    if (params.ftype == ForcingAlg::FORCING_0){
-      apply_cam_forcing_tracers(dt_remap);
-    }
-    if (params.ftype == ForcingAlg::FORCING_2 && params.nsplit_iteration == 1 ){
-      apply_cam_forcing_tracers(dt_remap*params.nsplit);
-    }
-
-    apply_cam_forcing_dynamics(dt_remap);
-    
-#else
-    // standalone homme, support ftype0 and ftype2
-    // ftype0  = ftype2 if dt_remap>=dt_tracer, but
-    // ftype0 != ftype2 for dt_remap<dt_tracer
-    if (params.ftype == ForcingAlg::FORCING_0 || 
-        params.ftype == ForcingAlg::FORCING_2) {
-      apply_cam_forcing(dt_remap);
-    }
-#endif
-
-    if (compute_diagnostics) {
-      Diagnostics& diags = context.get<Diagnostics>();
-      diags.run_diagnostics(true,0);
-    }
-
-    // Loop over rsplit vertically lagrangian timesteps
-    GPTLstart("tl-sc prim_step-loop");
-    prim_step(dt,compute_diagnostics);
-    for (int r=1; r<params.rsplit; ++r) {
-      tl.update_dynamics_levels(UpdateType::LEAPFROG);
-      prim_step(dt,false);
-    }
-    GPTLstop("tl-sc prim_step-loop");
-
-    tl.update_tracers_levels(params.dt_tracer_factor);
-
-    if (compute_diagnostics) {
-      Diagnostics& diags = context.get<Diagnostics>();
-      diags.run_diagnostics(false,3);
-    }
-
-    ////////////////////////////////////////////////////////////////////////
-    // apply vertical remap
-    // always for tracers
-    // if rsplit>0:  also remap dynamics and compute reference level ps_v
-    ////////////////////////////////////////////////////////////////////////
-    GPTLstart("tl-sc vertical_remap");
-    vertical_remap(dt_remap);
-    GPTLstop("tl-sc vertical_remap");
-
-    ////////////////////////////////////////////////////////////////////////
-    // time step is complete.  update some diagnostic variables:
-    // Q    (mixing ratio)
-    ////////////////////////////////////////////////////////////////////////
-    update_q(tl.np1_qdp,tl.np1);
+    prim_run_subcycle_eulerian<ScalarValue>(dt,compute_diagnostics);
   } else { // independent_time_steps
     prim_step_flexible(dt, compute_diagnostics);
   }
@@ -178,6 +120,116 @@ void prim_run_subcycle_c (const Real& dt, int& nstep, int& nm1, int& n0, int& np
 }
 
 } // extern "C"
+
+Real prim_run_subcycle_dt_remap (const Real dt)
+{
+  const auto& params = Context::singleton().get<SimulationParams>();
+  // dt_remap_factor = 0 means use eulerian code, not vert. lagrange
+  return params.dt_remap_factor == 0 ? dt*params.dt_tracer_factor
+                                     : dt*params.dt_remap_factor;
+}
+
+template<typename ST>
+void prim_run_subcycle_eulerian (const Real dt, const bool compute_diagnostics,
+                                 PrimRunSubcycleObserver* observer)
+{
+  constexpr bool is_sv = std::is_same_v<ST,ScalarValue>;
+
+  auto& context = Context::singleton();
+  SimulationParams& params = context.get<SimulationParams>();
+  TimeLevel& tl = context.get<TimeLevel>();
+
+  EKAT_REQUIRE_MSG (is_sv or not compute_diagnostics,
+      "[prim_run_subcycle_eulerian] Error! Diagnostics are only available for ST=ScalarValue.\n");
+
+  const Real dt_remap = prim_run_subcycle_dt_remap(dt);
+
+  tl.update_tracers_levels(params.dt_tracer_factor);
+
+  // Apply forcing.
+#if defined(CAM) || defined(SCREAM)
+  if constexpr (is_sv) {
+    // CAM and SCREAM support only ftype 0 and 2.
+    if (params.ftype == ForcingAlg::FORCING_0){
+      apply_cam_forcing_tracers(dt_remap);
+    }
+    if (params.ftype == ForcingAlg::FORCING_2 && params.nsplit_iteration == 1 ){
+      apply_cam_forcing_tracers(dt_remap*params.nsplit);
+    }
+
+    apply_cam_forcing_dynamics(dt_remap);
+  } else {
+    EKAT_ERROR_MSG ("[prim_run_subcycle_eulerian] Error! In CAM/SCREAM builds, only ST=ScalarValue is supported.\n");
+  }
+#else
+  // standalone homme, support ftype0 and ftype2
+  // ftype0  = ftype2 if dt_remap>=dt_tracer, but
+  // ftype0 != ftype2 for dt_remap<dt_tracer
+  if (params.ftype == ForcingAlg::FORCING_0 || 
+      params.ftype == ForcingAlg::FORCING_2) {
+    if constexpr (is_sv) {
+      apply_cam_forcing(dt_remap);
+    } else {
+#ifdef MODEL_THETA_L
+      apply_cam_forcing<ST>(dt_remap);
+#else
+      EKAT_ERROR_MSG ("[prim_run_subcycle_eulerian] Error! Only ST=ScalarValue is supported for this model.\n");
+#endif
+    }
+  }
+#endif
+
+  if (compute_diagnostics) {
+    Diagnostics& diags = context.get<Diagnostics>();
+    diags.run_diagnostics(true,0);
+  }
+
+  // Loop over rsplit vertically lagrangian timesteps
+  GPTLstart("tl-sc prim_step-loop");
+  if (observer) observer->before_prim_step(0);
+  prim_step<ST>(dt,compute_diagnostics);
+  for (int r=1; r<params.rsplit; ++r) {
+    tl.update_dynamics_levels(UpdateType::LEAPFROG);
+    if (observer) observer->before_prim_step(r);
+    prim_step<ST>(dt,false);
+  }
+  GPTLstop("tl-sc prim_step-loop");
+
+  tl.update_tracers_levels(params.dt_tracer_factor);
+
+  if (compute_diagnostics) {
+    Diagnostics& diags = context.get<Diagnostics>();
+    diags.run_diagnostics(false,3);
+  }
+
+  ////////////////////////////////////////////////////////////////////////
+  // apply vertical remap
+  // always for tracers
+  // if rsplit>0:  also remap dynamics and compute reference level ps_v
+  ////////////////////////////////////////////////////////////////////////
+  if (observer) observer->before_remap();
+  GPTLstart("tl-sc vertical_remap");
+  if constexpr (is_sv) {
+    vertical_remap(dt_remap);
+  } else {
+    EKAT_REQUIRE_MSG (context.has<VerticalRemapManagerST<ST>>(),
+        "[prim_run_subcycle_eulerian] Error! For ST!=ScalarValue, the Context must hold a VerticalRemapManagerST<ST>.\n");
+    context.get<VerticalRemapManagerST<ST>>().run_remap(tl.np1, tl.np1_qdp, dt_remap);
+  }
+  GPTLstop("tl-sc vertical_remap");
+
+  ////////////////////////////////////////////////////////////////////////
+  // time step is complete.  update some diagnostic variables:
+  // Q    (mixing ratio)
+  ////////////////////////////////////////////////////////////////////////
+  update_q_impl(context.get<ElementsST<ST>>().m_state, context.get<TracersST<ST>>(),
+                context.get<HybridVCoord>(), tl.np1_qdp, tl.np1, params.qsize);
+}
+
+template void prim_run_subcycle_eulerian<Real> (const Real, const bool, PrimRunSubcycleObserver*);
+#ifdef HOMMEXX_ENABLE_FAD_TYPES
+template void prim_run_subcycle_eulerian<DpFadType> (const Real, const bool, PrimRunSubcycleObserver*);
+#endif
 
 void update_q (const int np1_qdp, const int np1)
 {
