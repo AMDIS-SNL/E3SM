@@ -72,6 +72,8 @@ def parse_args(description, extra=None):
     p.add_argument("--moist", action="store_true", help="Run with moisture (use_moisture)")
     p.add_argument("--seed", type=int, default=0, help="Random seed (0: pick one)")
     p.add_argument("--num-calls", type=int, default=2, help="M, the number of calls of the chain")
+    p.add_argument("--ftype", type=int, default=0, choices=(-1, 0, 2),
+                   help="Forcing type (set via set_params; -1: no forcing)")
     if extra is not None:
         extra(p)
     return p.parse_args()
@@ -99,7 +101,7 @@ def init_model(args, dtypes=("real",), set_params=None):
     for d in dtypes:
         ph.enable_scalar_type(d)
     ph.read_params(str(nml))
-    p = {"alloc_sphere_coords": True, "nu_p": 0.0}
+    p = {"alloc_sphere_coords": True, "nu_p": 0.0, "ftype": args.ftype}
     if set_params is not None:
         p.update(set_params)
     ph.set_params(p)

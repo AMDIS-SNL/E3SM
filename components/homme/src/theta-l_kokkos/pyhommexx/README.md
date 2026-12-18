@@ -110,6 +110,11 @@ A NN outputs the forcing `F = (fm, ft, fq)` once every M calls of `forward(dt)` 
 linearity, `dJ/dF = sum_m w_m * dJ/d(forcing of call m)`, so HOMME provides the adjoint of one call,
 and the M-loop, the schedule and the sum are done in Python (`python/pyhommexx_chain`).
 
+The forcing is applied only with `ftype` 0 or 2. pyhommexx otherwise runs with `ftype=-1`, whatever
+the test case: `read_params` sets the C++ parameters before `model_init` lets the test case set
+`test_with_forcing`. So turn it on with `pyhommexx.set_params({'ftype': 0})` (at any time; in the
+standalone build, 0 and 2 both apply the forcing once per `forward` call, with `dt_remap`).
+
 C++ bindings (they need `enable_adjoint()`, `qsize>0`, `transport_alg=0`, and the configuration
 `Homme::prim_run_subcycle_adj` supports: ttype10, `limiter_option=9`, `nu_p=0`, `hypervis_scaling=0`,
 `nu_top<=0`, `rsplit>0`, a single rank):
@@ -143,7 +148,9 @@ Python driver (numpy; add `python/` to `sys.path`):
 (a `torch.autograd.Function`) returns the outputs as tensors, so that `J.backward()` runs the reverse
 sweep and puts `dJ/dF` in the gradients of `fm, ft, fq` (and from there into the NN's weights).
 
-Tests: `tests/test_adjoint_chain.py`, run by ctest (label `pyhommexx`) if numpy and mpi4py are found.
+Tests, run by ctest (label `pyhommexx`) if numpy and mpi4py are found: `tests/test_adjoint_chain.py`
+(finite-difference checks of dJ/dF and dJ/d(initial state), dry and moist, both schedules), and
+`tests/test_adjoint_chain_torch.py` (the `autograd.Function`, with a minimal NN; skipped without torch).
 Finite-difference checks need smooth perturbations (see above) and tracers away from 0: the
 tracers limiter makes the chain non-differentiable where tracers vanish, as in the `jw_baroclinic`
 initial condition (the tests replace its tracers with smooth positive ones).

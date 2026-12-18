@@ -5,7 +5,9 @@ For both forcing schedules required by the plan, (i) all at once [1,0,..,0] and 
 split [1/M,..,1/M], with an objective J touching dynamics, tracers and a diagnostic:
   - dJ/d(initial state, qdp) from the reverse sweep vs finite differences. This exercises the
     chaining of the calls' adjoints (time levels, qdp slots, ordering, sign).
-  - dJ/dF: zero, since pyhommexx runs with ftype=-1 (no forcing).
+  - dJ/dF from the reverse sweep vs finite differences, along fm, ft and fq separately (with
+    --ftype 0 or 2, set via set_params); or dJ/dF == 0 with --ftype -1 (no forcing).
+  - dJ/d(initial Q): nonzero only for tracer 0, and only if the moist forcing is on (it reads Q).
   - after backward, the live state is the one at the end of the chain.
 """
 
@@ -27,12 +29,20 @@ def main():
     fields = common.SmoothFields(ph, rng)
     common.set_tame_tracers(ph, fields)
 
-    # A smooth forcing (not applied with ftype=-1, but the chain sets it anyway)
+    forcing_on = args.ftype in (0, 2)
+    assert ph.get_params()["ftype"] == args.ftype
+
+    # A smooth forcing (with |dt_remap*fq| ~ 1e-4 of qdp, far from the qdp>=0 clip), and
+    # directions. J responds weakly to fq: the fq direction and its FD steps are larger, so that
+    # the change of J is well above the noise of the nonlinear solves (~1e-13 relative).
     probe = ForcingChain(ph, dt, [1.0] * M)
-    shp = probe.forcing_shapes
-    F = {"fm": 1e-4 * fields.stack(3, nlev),
-         "ft": 1e-5 * fields.scalar(nlev),
-         "fq": 1e-9 * (1 + fields.stack(shp["fq"][1], nlev))}
+    qsize = probe.forcing_shapes["fq"][1]
+    def forcing(fq_scale):
+        return {"fm": 1e-4 * fields.stack(3, nlev),
+                "ft": 1e-4 * fields.scalar(nlev),
+                "fq": fq_scale * (1 + fields.stack(qsize, nlev))}
+    F = forcing(1e-9)
+    dF = forcing(1e-6)
 
     ok = True
     for name, weights in (("all-at-once", [1.0] + [0.0] * (M - 1)),
@@ -57,10 +67,22 @@ def main():
         print(f"  live state at the end of the chain after backward: {'PASS' if same else 'FAIL'}")
         ok &= same
 
-        # No forcing is applied with ftype=-1
-        zero = all(not np.any(dJdF[n]) for n in dJdF)
-        print(f"  dJ/dF == 0 (ftype=-1): {'PASS' if zero else 'FAIL'}")
-        ok &= zero
+        if forcing_on:
+            # FD along each forcing field (separately: their contributions can cancel)
+            for n in ("fm", "ft", "fq"):
+                def J_of_h(h, n=n):
+                    ph.prim_run_subcycle_checkpoint_restore(0)
+                    Fh = dict(F)
+                    Fh[n] = F[n] + h * dF[n]
+                    return J.value(chain.forward(Fh, take_checkpoints=False))
+                hs = (1e-1, 3e-2, 1e-2) if n == "fq" else (1e-4, 3e-5, 1e-5)
+                ok &= common.fd_check(f"dJ/d{n}", J_of_h, common.dot([dJdF[n]], [dF[n]]),
+                                      common.abs_dot([dJdF[n]], [dF[n]]), hs=hs)
+        else:
+            # No forcing is applied with ftype=-1
+            zero = all(not np.any(dJdF[n]) for n in dJdF)
+            print(f"  dJ/dF == 0 (ftype=-1): {'PASS' if zero else 'FAIL'}")
+            ok &= zero
 
         # FD along a smooth relative perturbation of the initial vtheta_dp, u and qdp
         d_vth = x0["vtheta_dp"] * fields.scalar(nlev)
@@ -76,12 +98,18 @@ def main():
 
         g = (dJdx0["vtheta_dp"], dJdx0["u"], dJdx0["qdp"])
         d = (d_vth, d_u, d_qdp)
-        ok &= common.fd_check("dJ/dx0", J_of_h, common.dot(g, d), common.abs_dot(g, d))
+        # Smaller steps than for F: on some seeds, h=1e-5 is still in the nonlinear range
+        ok &= common.fd_check("dJ/dx0", J_of_h, common.dot(g, d), common.abs_dot(g, d),
+                              hs=(1e-4, 1e-5, 1e-6))
 
-        # Seeds on Q only reach the initial state through the dynamics/qdp, never Q itself
-        # (Q is recomputed by every call); except for the moist forcing, off here
-        q0 = not np.any(dJdx0["Q"])
-        print(f"  dJ/dQ0 == 0: {'PASS' if q0 else 'FAIL'}")
+        # Q is recomputed by every call (update_q), and only the moist forcing reads it
+        # (tracer 0's): so only then can dJ/d(initial Q) be nonzero, for tracer 0 only
+        if forcing_on and args.moist:
+            q0 = np.any(dJdx0["Q"][:, 0]) and not np.any(dJdx0["Q"][:, 1:])
+            print(f"  dJ/dQ0 nonzero for tracer 0 only: {'PASS' if q0 else 'FAIL'}")
+        else:
+            q0 = not np.any(dJdx0["Q"])
+            print(f"  dJ/dQ0 == 0: {'PASS' if q0 else 'FAIL'}")
         ok &= q0
 
     ph.finalize()

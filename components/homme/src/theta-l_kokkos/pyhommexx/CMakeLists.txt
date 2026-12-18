@@ -83,8 +83,13 @@ if (HOMMEXX_ENABLE_FAD_TYPES AND EXISTS ${PYHOMMEXX_VCOORD_DIR}/sabm-${PYHOMMEXX
         ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests;PYTHONDONTWRITEBYTECODE=1")
     endmacro ()
 
-    pyhommexx_add_test (pyhommexx_adjoint_chain_dry   test_adjoint_chain.py)
-    pyhommexx_add_test (pyhommexx_adjoint_chain_moist test_adjoint_chain.py --moist)
+    pyhommexx_add_test (pyhommexx_adjoint_chain_dry        test_adjoint_chain.py --ftype 0)
+    pyhommexx_add_test (pyhommexx_adjoint_chain_moist      test_adjoint_chain.py --ftype 0 --moist)
+    pyhommexx_add_test (pyhommexx_adjoint_chain_moist_ftype2 test_adjoint_chain.py --ftype 2 --moist)
+    pyhommexx_add_test (pyhommexx_adjoint_chain_noforcing  test_adjoint_chain.py --ftype -1 --moist)
+    # Skipped (return code 77) if torch is not installed
+    pyhommexx_add_test (pyhommexx_adjoint_chain_torch test_adjoint_chain_torch.py --ftype 0 --moist)
+    set_tests_properties (pyhommexx_adjoint_chain_torch PROPERTIES SKIP_RETURN_CODE 77)
   endif ()
 else ()
   message (STATUS "pyhommexx: the pyhommexx tests need HOMMEXX_ENABLE_FAD_TYPES=ON and "

@@ -24,7 +24,10 @@ NB_MODULE (pyhommexx,m) {
       "Overrides some of the parameters read from the namelist. Valid keys:\n"
       " - alloc_sphere_coords (bool)\n"
       " - nu_p (float): to be set after read_params and before model_init. Meant for tests that need a value\n"
-      "   the init checks reject (nu_p=0 for the adjoint of prim_step, which does not support nu_p>0 yet).");
+      "   the init checks reject (nu_p=0 for the adjoint of prim_step, which does not support nu_p>0 yet).\n"
+      " - ftype (int: -1, 0 or 2): the forcing type. With 0 or 2, forward() applies the forcing arrays\n"
+      "   (fm, ft, fq) once per call (apply_cam_forcing). pyhommexx otherwise runs with -1 (no forcing),\n"
+      "   whatever the test case. Can be set at any time.");
 
   // Model geometry utilities
   m.def("get_nelemd",&get_nelemd);

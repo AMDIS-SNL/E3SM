@@ -40,6 +40,7 @@ nb::dict get_params()
   params["hydrostatic"] = s.theta_hydrostatic_mode;
   params["nu"] = s.nu;
   params["ne"] = s.ne;
+  params["ftype"] = etoi(s.ftype);
 
   return params;
 }
@@ -70,10 +71,26 @@ void set_params(const nb::dict& params)
       EKAT_REQUIRE_MSG(not c.has<ElementsState>(),
           "[pyhommexx::set_params] Param 'nu_p' must be set before model_init(): it would be ignored.\n");
       s.nu_p = nb::cast<double>(value);
+    } else if (key_str=="ftype") {
+      // The standalone forcing (apply_cam_forcing) runs in prim_run_subcycle_c only if ftype is
+      // 0 or 2. The f90 init passes ftype=-1 to C++ unless the test case sets test_with_forcing,
+      // and pyhommexx always gets -1: read_params sets the C++ params before the test case
+      // (in model_init) can set test_with_forcing. So a Python driver applying its own forcing
+      // (e.g., a NN's) must turn it on here. ftype is read at each call, so this can be set at
+      // any time.
+      EKAT_REQUIRE_MSG(nb::isinstance<int>(value) and not nb::isinstance<bool>(value),
+          "[pyhommexx::set_params] Param 'ftype' should be an int (-1, 0 or 2).\n");
+      const int ftype = nb::cast<int>(value);
+      EKAT_REQUIRE_MSG(ftype==-1 or ftype==0 or ftype==2,
+          "[pyhommexx::set_params] Invalid value for 'ftype'.\n"
+          " - value: " + std::to_string(ftype) + "\n"
+          " - valid values: -1 (no forcing), 0, 2 (in the standalone build, both apply the forcing\n"
+          "   once per forward call, with dt_remap)\n");
+      s.ftype = static_cast<ForcingAlg>(ftype);
     } else {
       EKAT_ERROR_MSG("[pyhommexx::set_params] Invalid key for set_params.\n"
           " - key: " + key_str + "\n" +
-          " - valid keys: alloc_sphere_coords, nu_p\n");
+          " - valid keys: alloc_sphere_coords, nu_p, ftype\n");
     }
   }
 }
